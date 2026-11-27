@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use ming_tts_wgpu::gpu::{self, DevicePref};
 use ming_tts_wgpu::ops::{self, AttendParams, CfmStep, Lin, RopeTables};
 use ming_tts_wgpu::shaders;
+use ming_tts_wgpu::weights::{bf16_bytes_to_f16_checked, f16_to_f32};
 use std::process::ExitCode;
 
 mod fused_common;
@@ -120,6 +121,31 @@ fn bf16_bits(v: f32) -> u16 {
     (v.to_bits() >> 16) as u16
 }
 
+/// CPU reference using the exact f16 values the GPU shader loads.
+fn linear_cpu_f16w(
+    x: &[f32],
+    w_bf16: &[u8],
+    b: &[f32],
+    rows: usize,
+    k: usize,
+    tokens: usize,
+) -> Vec<f32> {
+    let w_f16 = bf16_bytes_to_f16_checked(w_bf16).expect("test weights fit in f16");
+    let mut y = vec![0.0; tokens * rows];
+    for tok in 0..tokens {
+        for r in 0..rows {
+            let mut s = b[r];
+            for i in 0..k {
+                let byte = 2 * (r * k + i);
+                let bits = u16::from_le_bytes([w_f16[byte], w_f16[byte + 1]]);
+                s += f16_to_f32(bits) * x[tok * k + i];
+            }
+            y[tok * rows + r] = s;
+        }
+    }
+    y
+}
+
 fn rope_tables(gpu: &ming_tts_wgpu::gpu::Gpu, theta: f64, dim: usize, cap: usize) -> RopeTables {
     let inv = (0..dim / 2)
         .map(|i| theta.powf((2 * i) as f64 / dim as f64).recip() as f32)
@@ -187,30 +213,21 @@ fn attention_cpu(
                 lo = g * p.group;
                 qpos = lo + p.group - 1;
             }
-            let mut m = f32::NEG_INFINITY;
+            let mut scores = Vec::with_capacity(qpos - lo + 1);
             for pos in lo..=qpos {
                 let mut s = 0.0;
                 for d in 0..dim {
                     s += q[t * p.stride + head * dim + d] * kc[(kv * p.cap + pos) * dim + d];
                 }
-                m = m.max(s * p.scale);
+                scores.push(s * p.scale);
             }
-            let mut den = 0.0;
-            for pos in lo..=qpos {
-                let mut s = 0.0;
-                for d in 0..dim {
-                    s += q[t * p.stride + head * dim + d] * kc[(kv * p.cap + pos) * dim + d];
-                }
-                den += (s * p.scale - m).exp();
-            }
+            let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let den = scores.iter().map(|s| (s - m).exp()).sum::<f32>();
             for d in 0..dim {
                 let mut acc = 0.0;
-                for pos in lo..=qpos {
-                    let mut s = 0.0;
-                    for dd in 0..dim {
-                        s += q[t * p.stride + head * dim + dd] * kc[(kv * p.cap + pos) * dim + dd];
-                    }
-                    acc += ((s * p.scale - m).exp() / den) * vc[(kv * p.cap + pos) * dim + d];
+                for (j, s) in scores.iter().enumerate() {
+                    let pos = lo + j;
+                    acc += ((s - m).exp() / den) * vc[(kv * p.cap + pos) * dim + d];
                 }
                 y[t * p.stride + head * dim + d] = acc;
             }
@@ -332,6 +349,7 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
         let bb = gpu.upload_f32(&b, "check.b");
         let lin = Lin {
             w: wbuf,
+            w_f16: None,
             b: bb,
             rows,
             in_features: k,
@@ -347,9 +365,11 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
         );
     }
 
-    // Tiled prefill path.
-    {
-        let (t, k, rows) = (65usize, 256usize, 128usize);
+    // Tiled prefill path: aligned and non-multiple-of-64 row tails.
+    for (name, t, k, rows) in [
+        ("gemm_bf16_64x64", 65usize, 256usize, 128usize),
+        ("gemm_bf16_64x64_tail", 73, 144, 130),
+    ] {
         let values = (0..rows * k)
             .map(|i| 0.02 + ((i % 41) as f32) * 0.002)
             .collect::<Vec<_>>();
@@ -359,7 +379,7 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
             w.push(bits as u8);
             w.push((bits >> 8) as u8);
         }
-        let b = vec![0.0f32; rows];
+        let b = (0..rows).map(|i| i as f32 * 0.001).collect::<Vec<_>>();
         let x = (0..t * k)
             .map(|i| 0.05 + ((i % 23) as f32) * 0.004)
             .collect::<Vec<_>>();
@@ -368,6 +388,7 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
         let bb = gpu.upload_f32(&b, "check.b");
         let lin = Lin {
             w: wbuf,
+            w_f16: None,
             b: bb,
             rows,
             in_features: k,
@@ -376,11 +397,53 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
         let yb = ops.linear_big(&lin, &xb, t)?;
         let got = gpu.read_f32(&yb, t * rows)?;
         check(
-            "gemm_prefill_48x64",
+            name,
             &got,
             &linear_cpu(&x, &w, &b, rows, k, t, false, k),
             failures,
         );
+    }
+
+    // Weights-only f16 path: real production dispatch, f32 activations/output.
+    if ops.use_f16() {
+        for (name, t, k, rows) in [
+            ("gemm_f16w_64x64", 65usize, 256usize, 128usize),
+            ("gemm_f16w_64x64_tail", 73, 144, 130),
+        ] {
+            let values = (0..rows * k)
+                .map(|i| 0.02 + ((i % 41) as f32) * 0.002)
+                .collect::<Vec<_>>();
+            let mut w = Vec::with_capacity(values.len() * 2);
+            for v in values {
+                w.extend_from_slice(&bf16_bits(v).to_le_bytes());
+            }
+            let b = (0..rows).map(|i| i as f32 * 0.001).collect::<Vec<_>>();
+            let x = (0..t * k)
+                .map(|i| 0.05 + ((i % 23) as f32) * 0.004)
+                .collect::<Vec<_>>();
+            let xb = gpu.upload_f32(&x, "check.f16w.x");
+            let bb = gpu.upload_f32(&b, "check.f16w.b");
+            let w_f16 = bf16_bytes_to_f16_checked(&w).expect("f16 check weights");
+            let lin = Lin {
+                w: gpu.upload_bf16_bytes(&w, "check.f16w.w"),
+                w_f16: Some(gpu.upload_bf16_bytes(&w_f16, "check.f16w.w.f16")),
+                b: bb,
+                rows,
+                in_features: k,
+                id: 0,
+            };
+            let yb = ops.linear_big(&lin, &xb, t)?;
+            let got = gpu.read_f32(&yb, t * rows)?;
+            check(
+                name,
+                &got,
+                &linear_cpu_f16w(&x, &w, &b, rows, k, t),
+                failures,
+            );
+        }
+    } else {
+        println!("SKIP gemm_f16w_64x64 (f16 disabled/unsupported)");
+        println!("SKIP gemm_f16w_64x64_tail (f16 disabled/unsupported)");
     }
 
     // RoPE: split-half, GPT-J interleaved, and a non-zero row base.
@@ -465,7 +528,7 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
     let dim = 64;
     let stride = q_heads * dim;
     let cap = 64;
-    let attn_cases: [(&str, AttendParams, usize, usize); 5] = [
+    let attn_cases: [(&str, AttendParams, usize, usize); 6] = [
         (
             "attend_causal",
             AttendParams::causal(5, 0, 7, dim, stride, cap),
@@ -496,12 +559,18 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
             q_heads,
             2,
         ),
+        (
+            "attend_long_540",
+            AttendParams::causal(540, 0, 7, dim, stride, 540),
+            q_heads,
+            kv_heads,
+        ),
     ];
     for (name, p, nq, nkv) in attn_cases {
         let q = (0..p.t_q * stride)
             .map(|i| ((i % 97) as f32) * 0.01)
             .collect::<Vec<_>>();
-        let kc = (0..(nq / p.heads_per_kv) * cap * dim)
+        let kc = (0..(nq / p.heads_per_kv) * p.cap * dim)
             .map(|i| ((i % 89) as f32) * 0.01)
             .collect::<Vec<_>>();
         let vc = (0..kc.len())
@@ -573,6 +642,112 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
     let got = gpu.read_f32(&yb, 6 * dim)?;
     let want = x.iter().cycle().take(6 * dim).copied().collect::<Vec<_>>();
     check("pack6", &got, &want, failures);
+
+    // Linear upsample (align_corners=false)
+    let (t_in, ch, scale) = (7usize, 32usize, 4usize);
+    let x = (0..t_in * ch)
+        .map(|i| (i as f32 * 0.017).sin())
+        .collect::<Vec<_>>();
+    let xb = gpu.upload_f32(&x, "check.upsample.x");
+    let t_out = t_in * scale;
+    let got = gpu.read_f32(&ops.linear_upsample(&xb, t_in, ch, scale), t_out * ch)?;
+    let ratio = t_in as f32 / t_out as f32;
+    let mut want = vec![0.0; t_out * ch];
+    for d in 0..t_out {
+        let src = (ratio * (d as f32 + 0.5) - 0.5).max(0.0);
+        let i0 = (src.floor() as usize).min(t_in - 1);
+        let i1 = (i0 + 1).min(t_in - 1);
+        let l1 = src - i0 as f32;
+        let l0 = 1.0 - l1;
+        for c in 0..ch {
+            want[d * ch + c] = x[i0 * ch + c] * l0 + x[i1 * ch + c] * l1;
+        }
+    }
+    // The interpolation crosses zero here; compare absolutely because a
+    // relative metric would amplify sub-ULP driver differences near zero.
+    let upsample_max_abs = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    if upsample_max_abs < 5e-7 {
+        println!("PASS linear_upsample                max_abs={upsample_max_abs:.3e}");
+    } else {
+        eprintln!("FAIL linear_upsample                max_abs={upsample_max_abs:.3e}");
+        *failures += 1;
+    }
+
+    // Pack frame rows + broadcast CLS (non-multiple-of-4 t_frames).
+    let (t_frames, dim, patch) = (13usize, 32usize, 4usize);
+    let p_count = t_frames.div_ceil(patch);
+    let h = (0..t_frames * dim)
+        .map(|i| i as f32 * 0.013 - 2.0)
+        .collect::<Vec<_>>();
+    let cls = (0..dim).map(|i| i as f32 * -0.021).collect::<Vec<_>>();
+    let hb = gpu.upload_f32(&h, "check.cls.h");
+    let cb = gpu.upload_f32(&cls, "check.cls.cls");
+    let got = gpu.read_f32(
+        &ops.pack_cls_rows(&hb, &cb, t_frames, p_count, dim, patch),
+        p_count * (patch + 1) * dim,
+    )?;
+    let mut want = vec![0.0f32; p_count * (patch + 1) * dim];
+    for p in 0..p_count {
+        for r in 0..patch {
+            let src = p * patch + r;
+            if src < t_frames {
+                want[(p * (patch + 1) + r) * dim..(p * (patch + 1) + r + 1) * dim]
+                    .copy_from_slice(&h[src * dim..(src + 1) * dim]);
+            }
+        }
+        want[(p * (patch + 1) + patch) * dim..(p * (patch + 1) + patch + 1) * dim]
+            .copy_from_slice(&cls);
+    }
+    check("pack_cls_rows", &got, &want, failures);
+
+    // Strided row extraction: VAE encoder (5,4) and batched aggregator (2,0).
+    let (count, dim, stride, offset) = (7usize, 32usize, 5usize, 4usize);
+    let x = (0..(count * stride + offset) * dim)
+        .map(|i| i as f32 * 0.011)
+        .collect::<Vec<_>>();
+    let xb = gpu.upload_f32(&x, "check.strided.x");
+    let got = gpu.read_f32(
+        &ops.extract_strided_rows(&xb, count, dim, stride, offset),
+        count * dim,
+    )?;
+    let want: Vec<f32> = (0..count)
+        .flat_map(|r| x[(r * stride + offset) * dim..(r * stride + offset + 1) * dim].to_vec())
+        .collect();
+    check("extract_strided_rows_vae", &got, &want, failures);
+    let (count, dim, stride, offset) = (7usize, 32usize, 2usize, 0usize);
+    let xb = gpu.upload_f32(&x, "check.strided2.x");
+    let got = gpu.read_f32(
+        &ops.extract_strided_rows(&xb, count, dim, stride, offset),
+        count * dim,
+    )?;
+    let want: Vec<f32> = (0..count)
+        .flat_map(|r| x[(r * stride + offset) * dim..(r * stride + offset + 1) * dim].to_vec())
+        .collect();
+    check("extract_strided_rows_agg", &got, &want, failures);
+
+    // Pack interleaved [word, x[i]] rows.
+    let (n, dim) = (5usize, 32usize);
+    let word = (0..dim).map(|i| i as f32 * 0.031).collect::<Vec<_>>();
+    let x = (0..n * dim)
+        .map(|i| i as f32 * -0.019 + 1.0)
+        .collect::<Vec<_>>();
+    let wb = gpu.upload_f32(&word, "check.agg.word");
+    let xb = gpu.upload_f32(&x, "check.agg.x");
+    let got = gpu.read_f32(&ops.pack_agg_batch(&wb, &xb, n, dim), 2 * n * dim)?;
+    let want: Vec<f32> = (0..2 * n)
+        .flat_map(|r| {
+            if r % 2 == 0 {
+                word.clone()
+            } else {
+                x[(r / 2) * dim..(r / 2 + 1) * dim].to_vec()
+            }
+        })
+        .collect();
+    check("pack_agg_batch", &got, &want, failures);
 
     // CFM Euler step.
     let n = 64;

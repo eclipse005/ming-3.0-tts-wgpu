@@ -483,3 +483,93 @@ fn main(
     }
 }
 "#;
+// Zero-shared-memory elementwise helpers: linear upsampling and row packing
+// for the VAE and the batched aggregator projection.
+
+/// PyTorch `F.interpolate(mode="linear", align_corners=False)` along time.
+pub const LINEAR_UPSAMPLE: &str = r#"
+struct Params { t_in: u32, ch: u32, scale: u32, _pad: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t_out = p.t_in * p.scale;
+    let idx = wg.x * 256u + lid.x;
+    if (idx >= t_out * p.ch) { return; }
+    let d = idx / p.ch;
+    let c = idx % p.ch;
+    let ratio = f32(p.t_in) / f32(t_out);
+    let src = max(ratio * (f32(d) + 0.5) - 0.5, 0.0);
+    let i0 = min(u32(floor(src)), p.t_in - 1u);
+    let i1 = select(i0, i0 + 1u, i0 + 1u < p.t_in);
+    let l1 = src - f32(i0);
+    let l0 = 1.0 - l1;
+    y[idx] = x[i0 * p.ch + c] * l0 + x[i1 * p.ch + c] * l1;
+}
+"#;
+
+/// Build [p_count * (patch + 1), dim] from frame rows and a broadcast cls row.
+pub const PACK_CLS_ROWS: &str = r#"
+struct Params { t_frames: u32, p_count: u32, dim: u32, patch_n: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> h: array<f32>;
+@group(0) @binding(2) var<storage, read> cls: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let stride = p.patch_n + 1u;
+    let total_rows = p.p_count * stride;
+    let idx = wg.x * 256u + lid.x;
+    if (idx >= total_rows * p.dim) { return; }
+    let row = idx / p.dim;
+    let col = idx % p.dim;
+    let blk = row / stride;
+    let rem = row % stride;
+    var val = 0.0;
+    if (rem == p.patch_n) {
+        val = cls[col];
+    } else {
+        let src = blk * p.patch_n + rem;
+        if (src < p.t_frames) { val = h[src * p.dim + col]; }
+    }
+    y[idx] = val;
+}
+"#;
+
+/// Extract `count` rows of width `dim` at `x[r * stride + offset, :]`.
+pub const EXTRACT_STRIDED_ROWS: &str = r#"
+struct Params { count: u32, dim: u32, stride: u32, offset: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let idx = wg.x * 256u + lid.x;
+    if (idx >= p.count * p.dim) { return; }
+    let r = idx / p.dim;
+    let c = idx % p.dim;
+    y[idx] = x[(r * p.stride + p.offset) * p.dim + c];
+}
+"#;
+
+/// Interleave a broadcast word row with `n` activation rows: [word, x[0], ...].
+pub const PACK_AGG_BATCH: &str = r#"
+struct Params { n: u32, dim: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> word: array<f32>;
+@group(0) @binding(2) var<storage, read> x: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let idx = wg.x * 256u + lid.x;
+    if (idx >= 2u * p.n * p.dim) { return; }
+    let row = idx / p.dim;
+    let col = idx % p.dim;
+    if ((row & 1u) == 0u) {
+        y[idx] = word[col];
+    } else {
+        y[idx] = x[(row >> 1u) * p.dim + col];
+    }
+}
+"#;

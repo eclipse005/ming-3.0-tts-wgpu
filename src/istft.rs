@@ -5,6 +5,7 @@
 //! Only ~12.5 frames per second of audio, so a CPU rustfft is far cheaper than
 //! shipping an FFT kernel to Vulkan.
 
+use rayon::prelude::*;
 use rustfft::{num_complex::Complex32, FftPlanner};
 
 pub struct Istft {
@@ -51,25 +52,38 @@ impl Istft {
             }
         }
 
-        let mut buf = vec![Complex32::new(0.0, 0.0); n];
-        let mut frame = vec![0f32; n];
-        for t in 0..t_frames {
-            let row = &spec[t * bins..(t + 1) * bins];
-            // Hermitian extension; torch.fft.irfft reads only .real of bin 0
-            // and of the Nyquist bin.
-            buf[0] = Complex32::new(row[0].re, 0.0);
-            buf[n / 2] = Complex32::new(row[n / 2].re, 0.0);
-            for k in 1..n / 2 {
-                let v = row[k];
-                buf[k] = v;
-                buf[n - k] = v.conj();
-            }
-            self.plan.process(&mut buf);
-            // norm="backward" => the inverse transform carries a 1/n factor
-            let inv = 1.0 / n as f32;
-            for i in 0..n {
-                frame[i] = buf[i].re * inv * self.win[i];
-            }
+        let scratch_len = self.plan.get_inplace_scratch_len();
+        let win = &self.win;
+        let plan = &self.plan;
+        let inv = 1.0 / n as f32;
+        let frames: Vec<Vec<f32>> = (0..t_frames)
+            .into_par_iter()
+            .map_init(
+                || {
+                    (
+                        vec![Complex32::new(0.0, 0.0); n],
+                        vec![Complex32::new(0.0, 0.0); scratch_len],
+                    )
+                },
+                |(buf, scratch), t| {
+                    let row = &spec[t * bins..(t + 1) * bins];
+                    // Hermitian extension; torch.fft.irfft reads only .real of bin 0
+                    // and of the Nyquist bin.
+                    buf[0] = Complex32::new(row[0].re, 0.0);
+                    buf[n / 2] = Complex32::new(row[n / 2].re, 0.0);
+                    for k in 1..n / 2 {
+                        let v = row[k];
+                        buf[k] = v;
+                        buf[n - k] = v.conj();
+                    }
+                    plan.process_with_scratch(buf, scratch);
+                    (0..n).map(|i| buf[i].re * inv * win[i]).collect()
+                },
+            )
+            .collect();
+        // Deterministic serial overlap-add keeps the accumulation order
+        // bit-for-bit identical to the original single-threaded path.
+        for (t, frame) in frames.iter().enumerate() {
             let base = t * self.hop;
             for i in 0..n {
                 y[base + i] += frame[i];
@@ -83,5 +97,65 @@ impl Istft {
             out.push(y[i] / env[i]);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_forward_matches_serial_reference() {
+        let (n_fft, hop, t_frames) = (64usize, 16usize, 11usize);
+        let win = (0..n_fft)
+            .map(|i| (std::f32::consts::PI * i as f32 / n_fft as f32).sin().powi(2))
+            .collect::<Vec<_>>();
+        let bins = n_fft / 2 + 1;
+        let spec: Vec<Complex32> = (0..t_frames * bins)
+            .map(|i| {
+                Complex32::new(
+                    (i as f32 * 0.031).sin() * 0.8,
+                    (i as f32 * 0.017).cos() * 0.4,
+                )
+            })
+            .collect();
+        let istft = Istft::new(n_fft, hop, win.clone());
+        let got = istft.forward(&spec, t_frames);
+
+        let mut planner = FftPlanner::new();
+        let plan = planner.plan_fft_inverse(n_fft);
+        let out_len = (t_frames - 1) * hop + n_fft;
+        let mut y = vec![0f32; out_len];
+        let mut env = vec![0f32; out_len];
+        for t in 0..t_frames {
+            let base = t * hop;
+            for i in 0..n_fft {
+                env[base + i] += win[i] * win[i];
+            }
+        }
+        let mut buf = vec![Complex32::new(0.0, 0.0); n_fft];
+        for t in 0..t_frames {
+            let row = &spec[t * bins..(t + 1) * bins];
+            buf[0] = Complex32::new(row[0].re, 0.0);
+            buf[n_fft / 2] = Complex32::new(row[n_fft / 2].re, 0.0);
+            for k in 1..n_fft / 2 {
+                buf[k] = row[k];
+                buf[n_fft - k] = row[k].conj();
+            }
+            plan.process(&mut buf);
+            let base = t * hop;
+            for i in 0..n_fft {
+                y[base + i] += buf[i].re / n_fft as f32 * win[i];
+            }
+        }
+        let pad = (n_fft - hop) / 2;
+        let want: Vec<f32> = (pad..out_len - pad).map(|i| y[i] / env[i]).collect();
+        assert_eq!(got.len(), want.len());
+        let max_abs = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_abs < 1e-6, "max_abs={max_abs}");
     }
 }

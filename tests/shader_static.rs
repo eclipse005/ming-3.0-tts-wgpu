@@ -16,6 +16,39 @@ fn all_shaders_pass_naga_and_16kib_limit() {
 }
 
 #[test]
+fn f16_shaders_only_widen_weights_and_keep_f32_state() {
+    let all = shaders::all_shaders();
+    let f16_shaders: Vec<_> = all.iter().filter(|s| s.uses_f16).collect();
+    assert!(
+        f16_shaders.iter().any(|s| s.name == "GEMM_F16W_64X64"),
+        "GEMM_F16W_64X64 must be registered and use f16"
+    );
+    for spec in f16_shaders {
+        assert!(
+            spec.wgsl.starts_with("enable f16;"),
+            "{} must declare `enable f16;` first",
+            spec.name
+        );
+        assert!(
+            spec.wgsl.contains("vec4<f32>("),
+            "{} must explicitly widen loaded weights",
+            spec.name
+        );
+        // FP16 storage is weights-only and read-only; no f16 outputs or
+        // activations are ever declared.
+        let read_write_f16 = spec.wgsl.contains("read_write> f16")
+            || spec.wgsl.contains("read_write> vec4<f16>")
+            || spec.wgsl.contains("read_write> array<f16>")
+            || spec.wgsl.contains("read_write> array<vec4<f16>");
+        assert!(
+            !read_write_f16,
+            "{} must not declare a read_write f16 storage buffer",
+            spec.name
+        );
+    }
+}
+
+#[test]
 fn device_pref_parse_all_forms() {
     use DevicePref::*;
     assert_eq!(DevicePref::parse("").unwrap(), Auto);
@@ -69,8 +102,21 @@ fn weights_zero_copy_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("model.safetensors");
     let tensors = vec![
-        ("f", "F32", vec![2usize, 2], [1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()),
-        ("be", "BF16", vec![2usize, 2], bf16_bytes(&[1.0, 2.0, 3.0, 4.0])),
+        (
+            "f",
+            "F32",
+            vec![2usize, 2],
+            [1.0f32, 2.0, 3.0, 4.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "be",
+            "BF16",
+            vec![2usize, 2],
+            bf16_bytes(&[1.0, 2.0, 3.0, 4.0]),
+        ),
         ("bo", "BF16", vec![3usize], bf16_bytes(&[1.0, 2.0, 3.0])),
     ];
     let mut header = serde_json::Map::new();

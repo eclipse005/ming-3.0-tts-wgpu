@@ -43,12 +43,26 @@ impl VaeEncoder {
         };
         let qlayer = |base: &str| -> Result<QwenLayer> {
             Ok(QwenLayer {
-                q: lin(&format!("{base}.self_attn.q_proj"), HIDDEN, HIDDEN)?,
-                k: lin(&format!("{base}.self_attn.k_proj"), KV_HEADS * HEAD_DIM, HIDDEN)?,
-                v: lin(&format!("{base}.self_attn.v_proj"), KV_HEADS * HEAD_DIM, HIDDEN)?,
+                qkv: Lin::load_concat(
+                    &gpu,
+                    w,
+                    &[
+                        (&format!("{base}.self_attn.q_proj"), HIDDEN),
+                        (&format!("{base}.self_attn.k_proj"), KV_HEADS * HEAD_DIM),
+                        (&format!("{base}.self_attn.v_proj"), KV_HEADS * HEAD_DIM),
+                    ],
+                    HIDDEN,
+                )?,
                 o: lin(&format!("{base}.self_attn.o_proj"), HIDDEN, HIDDEN)?,
-                gate: lin(&format!("{base}.mlp.gate_proj"), 4864, HIDDEN)?,
-                up: lin(&format!("{base}.mlp.up_proj"), 4864, HIDDEN)?,
+                gate_up: Lin::load_concat(
+                    &gpu,
+                    w,
+                    &[
+                        (&format!("{base}.mlp.gate_proj"), 4864),
+                        (&format!("{base}.mlp.up_proj"), 4864),
+                    ],
+                    HIDDEN,
+                )?,
                 down: lin(&format!("{base}.mlp.down_proj"), HIDDEN, 4864)?,
                 n1: gpu.upload_f32(&p(&format!("{base}.input_layernorm.weight"))?.to_f32()?, "n1"),
                 n2: gpu.upload_f32(&p(&format!("{base}.post_attention_layernorm.weight"))?.to_f32()?, "n2"),
@@ -81,11 +95,7 @@ impl VaeEncoder {
     }
 
     fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
-        self.ops.linear(lin, x, t)
-    }
-
-    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> BufRef {
-        self.ops.silu_mul(g, u, n)
+        self.ops.linear_big(lin, x, t)
     }
 
     fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> BufRef {
@@ -100,9 +110,8 @@ impl VaeEncoder {
         let cap = kv.cap;
         for layer in layers {
             let a = self.rms(&h, &layer.n1, t);
-            let q = self.mrow(&layer.q, &a, t)?;
-            let k = self.mrow(&layer.k, &a, t)?;
-            let v = self.mrow(&layer.v, &a, t)?;
+            let qkv = self.mrow(&layer.qkv, &a, t)?;
+            let (q, k, v) = self.ops.split_qkv(&qkv, t, HIDDEN, KV_HEADS * HEAD_DIM);
             // Qwen2 rotate-half; the audio encoder runs causal + a 64-token window
             self.ops.rope(&kv.rope, &q, Q_HEADS, 0, 0, t);
             self.ops.rope(&kv.rope, &k, KV_HEADS, 0, 0, t);
@@ -121,9 +130,8 @@ impl VaeEncoder {
             let o = self.mrow(&layer.o, &attn, t)?;
             h = self.add(&h, &o, t * HIDDEN);
             let a2 = self.rms(&h, &layer.n2, t);
-            let g = self.mrow(&layer.gate, &a2, t)?;
-            let up = self.mrow(&layer.up, &a2, t)?;
-            let sil = self.silu_mul(&g, &up, t * 4864);
+            let gu = self.mrow(&layer.gate_up, &a2, t)?;
+            let sil = self.ops.silu_mul_packed(&gu, t, 4864);
             let d = self.mrow(&layer.down, &sil, t)?;
             h = self.add(&h, &d, t * HIDDEN);
         }
@@ -147,37 +155,12 @@ impl VaeEncoder {
         let h_raw = self.stack(&self.enc, e2, t_frames)?;
         let h = self.rms(&h_raw, &self.enc_norm, t_frames);
 
-        // patch + cls frontend: [P*5, 896]
-        let h_host = self.gpu.read_f32(&h, t_frames * HIDDEN)?;
+        // patch + cls frontend: [p_count * (PATCH + 1), HIDDEN], all on device.
         let p_count = t_frames.div_ceil(PATCH);
-        let padded = p_count * PATCH;
-        let mut seq = vec![0f32; padded * 5 * HIDDEN]; // row 5p+4 = cls
-        for p in 0..p_count {
-            for f in 0..PATCH {
-                let src = p * PATCH + f;
-                if src < t_frames {
-                    seq[(p * 5 + f) * HIDDEN..(p * 5 + f) * HIDDEN + HIDDEN]
-                        .copy_from_slice(&h_host[src * HIDDEN..(src + 1) * HIDDEN]);
-                }
-            }
-        }
-        // cls rows come from the learned embedding (broadcast)
-        let cls_host = self.gpu.read_f32(&self.cls, HIDDEN)?;
-        for p in 0..p_count {
-            seq[(p * 5 + 4) * HIDDEN..(p * 5 + 4) * HIDDEN + HIDDEN].copy_from_slice(&cls_host);
-        }
-        let seq_buf = self.gpu.upload_f32(&seq, "v.seq");
-        let a_raw = self.stack(&self.agg, BufRef::Owned(seq_buf), p_count * 5)?;
-        let a = self.rms(&a_raw, &self.agg_norm, padded * 5);
-
-        // extract cls positions (every 5th row, offset 4)
-        let a_host = self.gpu.read_f32(&a, p_count * 5 * HIDDEN)?;
-        let mut cls_rows = vec![0f32; p_count * HIDDEN];
-        for p in 0..p_count {
-            cls_rows[p * HIDDEN..(p + 1) * HIDDEN].copy_from_slice(
-                &a_host[(p * 5 + 4) * HIDDEN..(p * 5 + 4) * HIDDEN + HIDDEN]);
-        }
-        let cr = self.gpu.upload_f32(&cls_rows, "v.clsrows");
+        let seq_buf = self.ops.pack_cls_rows(&h, &self.cls, t_frames, p_count, HIDDEN, PATCH);
+        let a_raw = self.stack(&self.agg, seq_buf, p_count * (PATCH + 1))?;
+        let a = self.rms(&a_raw, &self.agg_norm, p_count * (PATCH + 1));
+        let cr = self.ops.extract_strided_rows(&a, p_count, HIDDEN, PATCH + 1, PATCH);
         let out = self.mrow(&self.fc3, &cr, p_count)?;
         let flat = self.gpu.read_f32(&out, p_count * 128)?;
         // diffusers OobleckDiagonalGaussianDistribution: mean = chunk 0,

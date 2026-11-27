@@ -166,6 +166,7 @@ pub fn make_lin(
     let b: Vec<f32> = (0..rows).map(|i| (i as f32) * 0.01 - 0.2).collect();
     let lin = Lin {
         w: gpu.upload_bf16_bytes(&w, &format!("{label}.w")),
+        w_f16: None,
         b: gpu.upload_f32(&b, &format!("{label}.b")),
         rows,
         in_features: k,

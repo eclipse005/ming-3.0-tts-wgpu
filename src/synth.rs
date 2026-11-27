@@ -228,7 +228,7 @@ fn load_backend(a: &Args, model_dir: &Path, needs_encoder: bool) -> Result<Box<d
     println!(
         "device: {} | large-t: {}",
         pl.gpu.describe(),
-        if pl.ops.large_t_tile() { "48x64 tile" } else { "12-token window" }
+        if pl.ops.large_t_tile() { "64x64 tile" } else { "12-token window" }
     );
     if std::env::var("MING_MEM").is_ok() {
         let (cum, peak) = pl.gpu.mem_stats();

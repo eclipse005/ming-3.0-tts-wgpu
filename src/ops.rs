@@ -10,7 +10,7 @@
 use crate::gpu::{BufRef, Gpu};
 use crate::nn::{kernel, kernel_rw};
 use crate::shaders;
-use crate::weights::Weights;
+use crate::weights::{bf16_bytes_to_f16_checked, Weights};
 use anyhow::{bail, Result};
 use wgpu::Buffer;
 
@@ -37,21 +37,13 @@ pub fn uni4(a: u32, b: u32, c: u32, d: u32) -> [u8; 16] {
     u
 }
 
-/// Five-field block for kernels that walk a token window (the 48x64 tiled
-/// GEMM: rows, K, tokens in this tile, kg, token offset).
-pub fn uni5(a: u32, b: u32, c: u32, d: u32, e: u32) -> [u8; 32] {
-    let mut u = [0u8; 32];
-    u[0..4].copy_from_slice(&a.to_le_bytes());
-    u[4..8].copy_from_slice(&b.to_le_bytes());
-    u[8..12].copy_from_slice(&c.to_le_bytes());
-    u[12..16].copy_from_slice(&d.to_le_bytes());
-    u[16..20].copy_from_slice(&e.to_le_bytes());
-    u
-}
-
 /// A bias-ful linear layer with bf16 weights kept packed 2-per-u32.
 pub struct Lin {
     pub w: Buffer,
+    /// Checked binary16 weights for the read-only f16 GEMM path. Only set by
+    /// `load_with_f16` / `load_concat_with_f16` on capable adapters; absent
+    /// everywhere else, so no extra buffer is allocated.
+    pub w_f16: Option<Buffer>,
     pub b: Buffer,
     pub rows: usize,
     pub in_features: usize,
@@ -84,11 +76,57 @@ impl Lin {
         };
         Ok(Self {
             w: wbuf,
+            w_f16: None,
             b: bbuf,
             rows,
             in_features,
             id: Self::next_id(),
         })
+    }
+
+    /// Load a linear with an additional checked f16 weight copy for the
+    /// weights-only GEMM. Anything outside f16 range simply leaves `w_f16`
+    /// unset; the caller falls back to the bf16 path.
+    pub fn load_with_f16(
+        gpu: &Gpu,
+        w: &Weights,
+        base: &str,
+        rows: usize,
+        in_features: usize,
+        enable_f16: bool,
+    ) -> Result<Self> {
+        let mut lin = Self::load(gpu, w, base, rows, in_features)?;
+        if enable_f16 && in_features.is_multiple_of(16) {
+            let raw = w.get(&format!("{base}.weight"))?.bf16_raw_bytes()?;
+            lin.w_f16 = Self::upload_checked_f16(gpu, raw, in_features);
+        }
+        Ok(lin)
+    }
+
+    /// Concatenated variant of [`Self::load_with_f16`].
+    pub fn load_concat_with_f16(
+        gpu: &Gpu,
+        w: &Weights,
+        parts: &[(&str, usize)],
+        in_features: usize,
+        enable_f16: bool,
+    ) -> Result<Self> {
+        let mut lin = Self::load_concat(gpu, w, parts, in_features)?;
+        if enable_f16 && in_features.is_multiple_of(16) {
+            let mut raw = Vec::with_capacity(lin.rows * in_features * 2);
+            for (base, _) in parts {
+                raw.extend_from_slice(w.get(&format!("{base}.weight"))?.bf16_raw_bytes()?);
+            }
+            lin.w_f16 = Self::upload_checked_f16(gpu, &raw, in_features);
+        }
+        Ok(lin)
+    }
+
+    fn upload_checked_f16(gpu: &Gpu, raw: &[u8], in_features: usize) -> Option<Buffer> {
+        if !in_features.is_multiple_of(16) {
+            return None;
+        }
+        bf16_bytes_to_f16_checked(raw).map(|bytes| gpu.upload_bf16_bytes(&bytes, "lin.w.f16"))
     }
 
     /// Concatenate several same-width linears into one layer. Used by the
@@ -125,6 +163,7 @@ impl Lin {
         }
         Ok(Self {
             w: gpu.upload_bf16_bytes(&wbytes, "lin.concat.w"),
+            w_f16: None,
             b: gpu.upload_f32(&bias, "lin.concat.b"),
             rows,
             in_features,
@@ -140,12 +179,9 @@ impl Lin {
 
 /// One pre-norm transformer layer of a Qwen2-family stack.
 pub struct QwenLayer {
-    pub q: Lin,
-    pub k: Lin,
-    pub v: Lin,
+    pub qkv: Lin,
     pub o: Lin,
-    pub gate: Lin,
-    pub up: Lin,
+    pub gate_up: Lin,
     pub down: Lin,
     pub n1: Buffer,
     pub n2: Buffer,
@@ -239,7 +275,7 @@ impl KvCache {
     }
 }
 
-/// Attention kernel arguments (mirrors the ATTEND Params struct).
+/// Attention kernel arguments (mirrors the flash-attention Params struct).
 #[derive(Clone, Copy)]
 pub struct AttendParams {
     pub t_q: usize,
@@ -373,6 +409,9 @@ pub struct Ops {
     k_split_qkv: crate::nn::Kernel,
     k_silu_mul_packed: crate::nn::Kernel,
     k_prefill_tile: crate::nn::Kernel,
+    /// Native f16-weight GEMM, compiled only when the device advertises it.
+    k_gemm_f16w_64x64: Option<crate::nn::Kernel>,
+    use_f16: bool,
     /// Tile allowed for post-hoc (decoder) linears: discrete GPUs only.
     prefill_tiled: bool,
     k_rope: crate::nn::Kernel,
@@ -389,6 +428,10 @@ pub struct Ops {
     k_add: crate::nn::Kernel,
     k_pack3: crate::nn::Kernel,
     k_pack6: crate::nn::Kernel,
+    k_linear_upsample: crate::nn::Kernel,
+    k_pack_cls_rows: crate::nn::Kernel,
+    k_extract_strided_rows: crate::nn::Kernel,
+    k_pack_agg_batch: crate::nn::Kernel,
     k_cfm: crate::nn::Kernel,
 }
 
@@ -397,6 +440,12 @@ impl Ops {
         // Never compile subgroup modules when the adapter/feature is
         // unavailable (MING_NO_SUBGROUP=1 or a non-subgroup backend).
         let use_subgroup = gpu.caps.has_subgroup && gpu.caps.subgroup_min_size >= 8;
+        let use_f16 = gpu.caps.has_f16 && std::env::var_os("MING_NO_F16").is_none();
+        let attend_wgsl = if use_subgroup {
+            shaders::flash_attention_sg_f32()
+        } else {
+            shaders::flash_attention_f32(false)
+        };
         Self {
             k_rms: kernel_rw(
                 &gpu,
@@ -523,9 +572,11 @@ impl Ops {
             ),
             k_split_qkv: kernel_rw(&gpu, shaders::SPLIT_QKV, 1, 3),
             k_silu_mul_packed: kernel_rw(&gpu, shaders::SILU_MUL_PACKED, 1, 1),
-            k_prefill_tile: kernel(&gpu, shaders::GEMM_PREFILL_48X64, 3),
+            k_prefill_tile: kernel(&gpu, shaders::GEMM_BF16_64X64, 3),
+            k_gemm_f16w_64x64: use_f16.then(|| kernel(&gpu, shaders::GEMM_F16W_64X64, 3)),
+            use_f16,
             // Large-t strategy follows the adapter class, because the two
-            // kernels are bound by different things: the 48x64 tile is compute
+            // kernels are bound by different things: the 64x64 tile is compute
             // bound and needs a discrete GPU's FP32 throughput, while the
             // register-window kernel is bandwidth bound and wins on integrated
             // ones (measured: tile is 2x faster on a P104, 1.6x slower on an
@@ -536,7 +587,7 @@ impl Ops {
                 _ => gpu.device_type == wgpu::DeviceType::DiscreteGpu || gpu.backend == "metal",
             },
             k_rope: kernel(&gpu, shaders::ROPE, 2),
-            k_attend: kernel(&gpu, shaders::ATTEND, 3),
+            k_attend: kernel(&gpu, &attend_wgsl, 3),
             k_attend_simple: kernel(&gpu, shaders::ATTEND_SIMPLE, 3),
             cpu_attend: gpu.device_type == wgpu::DeviceType::Cpu,
             k_kv_write: kernel(&gpu, shaders::KV_WRITE, 1),
@@ -547,6 +598,10 @@ impl Ops {
             k_add: kernel(&gpu, shaders::ADD, 2),
             k_pack3: kernel(&gpu, shaders::PACK3, 3),
             k_pack6: kernel(&gpu, shaders::PACK6, 4),
+            k_linear_upsample: kernel(&gpu, shaders::LINEAR_UPSAMPLE, 1),
+            k_pack_cls_rows: kernel(&gpu, shaders::PACK_CLS_ROWS, 2),
+            k_extract_strided_rows: kernel(&gpu, shaders::EXTRACT_STRIDED_ROWS, 1),
+            k_pack_agg_batch: kernel(&gpu, shaders::PACK_AGG_BATCH, 2),
             k_cfm: kernel(&gpu, shaders::CFM_STEP, 3),
             gpu,
         }
@@ -669,8 +724,13 @@ impl Ops {
             .run_cached(&self.gpu, key, &uni1(dim as u32), &[z, w, b], out, 2, 1);
     }
 
+    /// Whether native f16-weight kernels are enabled on this adapter.
+    pub fn use_f16(&self) -> bool {
+        self.use_f16
+    }
+
     /// Which large-t (VAE decode/encode, long prefill) kernel the adapter got:
-    /// the 48x64 tile on discrete GPUs, the register window elsewhere.
+    /// the 64x64 tile on discrete GPUs, the register window elsewhere.
     pub fn large_t_tile(&self) -> bool {
         self.prefill_tiled
     }
@@ -753,52 +813,53 @@ impl Ops {
         self.linear_into(lin, x, y, t);
     }
 
-    /// Decoder-side linear. The 48x64 tile is allowed here because this output
-    /// only becomes the waveform: it never feeds the autoregressive loop, so a
-    /// different reduction order cannot change the token trajectory. Prefill and
-    /// the VAE encoder deliberately stay on the window kernel (`linear_into`) --
-    /// routing the tile through those shifted the stop step on long single
-    /// segments (S3/S10) and would break the "same duration" acceptance bar.
+    /// Large-t linear. The 64x64 tile is one 2D dispatch over any rows and
+    /// token count; its f32 reduction order can feed the autoregressive loop
+    /// only when the smoke tests confirm the stop step is unchanged.
     pub fn linear_big(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
-        if t > 8
-            && self.prefill_tiled
-            && lin.rows.is_multiple_of(64)
-            && lin.in_features.is_multiple_of(32)
-        {
+        // Weights-only f16: activations, biases and outputs stay f32. This
+        // path is deliberately tested through the same entry point used by
+        // the VAE decoder, so gpu_check exercises production dispatch.
+        if t > 8 && lin.in_features.is_multiple_of(16) {
+            if let (Some(k_f16), Some(w_f16)) = (&self.k_gemm_f16w_64x64, &lin.w_f16) {
+                if std::env::var("MING_PREFILL").ok().as_deref() != Some("base") {
+                    let y = BufRef::Pooled(
+                        self.gpu
+                            .alloc_scratch((t * lin.rows * 4) as u64, "linear.f16w.y"),
+                    );
+                    k_f16.run(
+                        &self.gpu,
+                        &uni4(lin.rows as u32, lin.in_features as u32, t as u32, 0),
+                        &[w_f16, x, &lin.b],
+                        &y,
+                        lin.rows.div_ceil(64) as u32,
+                        t.div_ceil(64) as u32,
+                    );
+                    return Ok(y);
+                }
+            }
+        }
+        if t > 8 && self.prefill_tiled && lin.in_features.is_multiple_of(16) {
             let y = BufRef::Pooled(
                 self.gpu
                     .alloc_scratch((t * lin.rows * 4) as u64, "linear.y"),
             );
-            self.tile_chunks(lin, x, &y, t);
+            self.k_prefill_tile.run(
+                &self.gpu,
+                &uni4(
+                    lin.rows as u32,
+                    lin.in_features as u32,
+                    t as u32,
+                    (lin.in_features / 8) as u32,
+                ),
+                &[&lin.w, x, &lin.b],
+                &y,
+                lin.rows.div_ceil(64) as u32,
+                t.div_ceil(64) as u32,
+            );
             return Ok(y);
         }
         self.linear(lin, x, t)
-    }
-
-    /// Walk `t` tokens through the 64-row x 48-token tile, one window at a time.
-    fn tile_chunks(&self, lin: &Lin, x: &Buffer, y: &Buffer, t: usize) {
-        let mut tok0 = 0usize;
-        while tok0 < t {
-            let n = (t - tok0).min(48);
-            self.k_prefill_tile.run(
-                &self.gpu,
-                &uni5(
-                    lin.rows as u32,
-                    lin.in_features as u32,
-                    // n_tok is the GLOBAL end of this window: the kernel compares
-                    // `tok0 + local` against it, so passing the window length
-                    // alone would zero every chunk but the first.
-                    (tok0 + n) as u32,
-                    (lin.in_features / 8) as u32,
-                    tok0 as u32,
-                ),
-                &[&lin.w, x, &lin.b],
-                y,
-                (lin.rows / 64) as u32,
-                n.div_ceil(48) as u32,
-            );
-            tok0 += n;
-        }
     }
 
     pub fn linear_into(&self, lin: &Lin, x: &Buffer, y: &Buffer, t: usize) {
@@ -1280,6 +1341,82 @@ impl Ops {
             (rows * dim).div_ceil(256) as u32,
             1,
         );
+    }
+
+    /// Linear interpolation of [t_in, ch] to [t_in * scale, ch], all on device.
+    pub fn linear_upsample(&self, x: &Buffer, t_in: usize, ch: usize, scale: usize) -> BufRef {
+        let t_out = t_in * scale;
+        let total = t_out * ch;
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((total * 4) as u64, "upsample.y"));
+        self.k_linear_upsample.run(
+            &self.gpu,
+            &uni4(t_in as u32, ch as u32, scale as u32, 0),
+            &[x],
+            &y,
+            total.div_ceil(256) as u32,
+            1,
+        );
+        y
+    }
+
+    /// Assemble [p_count * (patch + 1), dim] from frame rows + broadcast cls.
+    pub fn pack_cls_rows(
+        &self,
+        h: &Buffer,
+        cls: &Buffer,
+        t_frames: usize,
+        p_count: usize,
+        dim: usize,
+        patch: usize,
+    ) -> BufRef {
+        let total = p_count * (patch + 1) * dim;
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((total * 4) as u64, "cls.seq.y"));
+        self.k_pack_cls_rows.run(
+            &self.gpu,
+            &uni4(t_frames as u32, p_count as u32, dim as u32, patch as u32),
+            &[h, cls],
+            &y,
+            total.div_ceil(256) as u32,
+            1,
+        );
+        y
+    }
+
+    /// Extract strided rows `x[r * stride + offset, :]` into a compact buffer.
+    pub fn extract_strided_rows(
+        &self,
+        x: &Buffer,
+        count: usize,
+        dim: usize,
+        stride: usize,
+        offset: usize,
+    ) -> BufRef {
+        let total = count * dim;
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((total * 4) as u64, "strided.y"));
+        self.k_extract_strided_rows.run(
+            &self.gpu,
+            &uni4(count as u32, dim as u32, stride as u32, offset as u32),
+            &[x],
+            &y,
+            total.div_ceil(256) as u32,
+            1,
+        );
+        y
+    }
+
+    /// Pack [word, x[0], word, x[1], ...] for the batched aggregator.
+    pub fn pack_agg_batch(&self, word: &Buffer, x: &Buffer, n: usize, dim: usize) -> BufRef {
+        let total = 2 * n * dim;
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((total * 4) as u64, "agg.batch.seq"));
+        self.k_pack_agg_batch.run(
+            &self.gpu,
+            &uni2(n as u32, dim as u32),
+            &[word, x],
+            &y,
+            total.div_ceil(256) as u32,
+            1,
+        );
+        y
     }
 
     /// One CFM Euler step, on device: y += (pred + (pred-null)*cfg)*dt + k*sde.

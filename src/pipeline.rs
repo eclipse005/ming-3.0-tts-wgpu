@@ -190,11 +190,6 @@ impl Pipeline {
         Ok(out)
     }
 
-    /// Project one latent patch [64] to a 896-wide LLM embedding (linear_proj_audio).
-    pub fn project_latent(&self, latent: &[f32]) -> Result<Vec<f32>> {
-        self.dit.agg_forward(latent)
-    }
-
     /// Project a 192-dim CAMPlus embedding into the 896-dim LLM space
     /// (BailingMM.spk_head). A zero speaker embedding is applied AFTER the
     /// projection in the reference, so it is just a zero row here.
@@ -356,13 +351,9 @@ impl Pipeline {
         Ok(wav)
     }
 
-    /// Project a whole prompt latent, patch by patch (linear_proj_audio).
+    /// Project a whole prompt latent in one GPU batch (linear_proj_audio).
     pub fn project_latent_rows(&self, latent: &[f32], n: usize) -> Result<Vec<f32>> {
-        let mut rows = Vec::with_capacity(n * LATENT_DIM);
-        for i in 0..n {
-            rows.extend_from_slice(&self.project_latent(&latent[i * LATENT_DIM..(i + 1) * LATENT_DIM])?);
-        }
-        Ok(rows)
+        self.dit.agg_forward_batch(latent, n)
     }
 
     /// Encode a 44.1 kHz waveform into a prompt latent, exactly like

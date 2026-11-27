@@ -16,11 +16,12 @@ mod gemv_t6;
 mod llm_fused;
 mod prefill;
 
-pub use attention::{ATTEND, ATTEND_SIMPLE, KV_WRITE, ROPE};
+pub use attention::{flash_attention_f32, flash_attention_sg_f32, ATTEND_SIMPLE, KV_WRITE, ROPE};
 pub use dit_fused::{gemv_add_vec4, rmsnorm_gemv_vec4, small_group_rope_attend};
 pub use elementwise::{
-    ADD, APPEND_LATENT_HIST, CFM_STEP, GELU_TANH, GELU_TANH_STABLE, PACK3, PACK6, RMSNORM,
-    RMSNORM_SG, RMSNORM_TWO_ROWS, RMSNORM_TWO_ROWS_SG, SILU_MUL, STOP_HEAD_F32, STOP_HEAD_F32_SG,
+    ADD, APPEND_LATENT_HIST, CFM_STEP, EXTRACT_STRIDED_ROWS, GELU_TANH, GELU_TANH_STABLE,
+    LINEAR_UPSAMPLE, PACK3, PACK6, PACK_AGG_BATCH, PACK_CLS_ROWS, RMSNORM, RMSNORM_SG,
+    RMSNORM_TWO_ROWS, RMSNORM_TWO_ROWS_SG, SILU_MUL, STOP_HEAD_F32, STOP_HEAD_F32_SG,
 };
 pub use gemv::{GEMV_BF16W, GEMV_MROW, GEMV_MROW_T4, GEMV_MROW_T8};
 pub use gemv_t1::{gemv_t1_vec4, gemv_t1_vec4_sg};
@@ -29,7 +30,7 @@ pub use llm_fused::{
     gemv_t1_add_vec4, rmsnorm_gemv_t1_vec4, rope_kv_attend_gqa_t1, silu_down_add_t1_vec4,
     SILU_MUL_PACKED, SPLIT_QKV,
 };
-pub use prefill::GEMM_PREFILL_48X64;
+pub use prefill::{GEMM_BF16_64X64, GEMM_F16W_64X64};
 
 pub struct ShaderSpec {
     pub name: String,
@@ -69,8 +70,13 @@ pub fn all_shaders() -> Vec<ShaderSpec> {
         spec("GELU_TANH_STABLE", GELU_TANH_STABLE),
         spec("CFM_STEP", CFM_STEP),
         spec("APPEND_LATENT_HIST", APPEND_LATENT_HIST),
+        spec("LINEAR_UPSAMPLE", LINEAR_UPSAMPLE),
+        spec("PACK_CLS_ROWS", PACK_CLS_ROWS),
+        spec("EXTRACT_STRIDED_ROWS", EXTRACT_STRIDED_ROWS),
+        spec("PACK_AGG_BATCH", PACK_AGG_BATCH),
         spec("ROPE", ROPE),
-        spec("ATTEND", ATTEND),
+        spec("FLASH_ATTENTION_F32", &flash_attention_f32(false)),
+        spec("FLASH_ATTENTION_SG_F32", &flash_attention_sg_f32()),
         spec("ATTEND_SIMPLE", ATTEND_SIMPLE),
         spec("KV_WRITE", KV_WRITE),
         spec("GEMV_BF16W", GEMV_BF16W),
@@ -78,7 +84,8 @@ pub fn all_shaders() -> Vec<ShaderSpec> {
         spec("GEMV_MROW_T4", GEMV_MROW_T4),
         spec("GEMV_MROW_T8", GEMV_MROW_T8),
         spec("GEMV_V4_T6", GEMV_V4_T6),
-        spec("GEMM_PREFILL_48X64", GEMM_PREFILL_48X64),
+        spec("GEMM_BF16_64X64", GEMM_BF16_64X64),
+        spec("GEMM_F16W_64X64", GEMM_F16W_64X64),
         spec("gemv_t1_vec4(8,128,2)", &gemv_t1_vec4(8, 128, 2)),
         spec(
             "gemv_t1_vec4_sg(8,128,2)",

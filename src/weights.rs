@@ -93,7 +93,10 @@ impl<'a> TensorView<'a> {
         match rem {
             [] => {}
             [lo, hi] => out.push((*lo as u32) | ((*hi as u32) << 8)),
-            _ => bail!("bf16 data length {} is not a multiple of 2", self.data.len()),
+            _ => bail!(
+                "bf16 data length {} is not a multiple of 2",
+                self.data.len()
+            ),
         }
         Ok(out)
     }
@@ -104,7 +107,10 @@ impl<'a> TensorView<'a> {
             bail!("raw bf16 accessor requires bf16 weights");
         }
         if !self.data.len().is_multiple_of(2) {
-            bail!("bf16 data length {} is not a multiple of 2", self.data.len());
+            bail!(
+                "bf16 data length {} is not a multiple of 2",
+                self.data.len()
+            );
         }
         Ok(self.data)
     }
@@ -118,8 +124,7 @@ pub struct Weights {
 
 impl Weights {
     pub fn load(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("open {}", path.display()))?;
+        let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mmap = Arc::new(unsafe { Mmap::map(&file)? });
         let st = SafeTensors::deserialize(&mmap).context("parse safetensors")?;
         let mut map = HashMap::new();
@@ -154,4 +159,173 @@ impl Weights {
 #[inline]
 pub fn bf16_widen(u: u32) -> f32 {
     f32::from_bits(u << 16)
+}
+
+/// Checked IEEE-754 binary32 -> binary16 conversion (round-to-nearest-even).
+///
+/// Returns `None` for non-finite inputs and for any magnitude above the f16
+/// maximum (65504). Weights are the only values allowed through this path;
+/// activations and accumulators stay f32.
+pub fn f32_to_f16_checked(v: f32) -> Option<u16> {
+    if !v.is_finite() || v.abs() > 65504.0 {
+        return None;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    // Binary32 subnormal values (|v| < 2^-126) are far below the f16
+    // subnormal range; they round to signed zero.
+    if exp == 0 {
+        return Some(sign);
+    }
+    let sig = 0x0080_0000u32 | (bits & 0x007f_ffff);
+    let unbiased = exp - 127;
+
+    if unbiased >= -14 {
+        // Normal f16: keep the leading 1 implicit and round the 13 mantissa
+        // bits thrown away, with ties to even.
+        let frac_bits = sig & 0x007f_ffff;
+        let half = (frac_bits >> 12) & 1;
+        let sticky = frac_bits & 0x0fff != 0;
+        let mut frac = frac_bits >> 13;
+        if half != 0 && (sticky || frac & 1 != 0) {
+            frac += 1;
+        }
+        let mut exp16 = (unbiased + 15) as u32;
+        if frac == 0x400 {
+            frac = 0;
+            exp16 += 1;
+        }
+        if exp16 >= 31 {
+            return None;
+        }
+        Some(sign | ((exp16 << 10) as u16) | frac as u16)
+    } else {
+        // Subnormal f16: value = sig * 2^(unbiased-23), one f16 ulp is
+        // 2^-24, so the encoded significand is sig * 2^(unbiased+1).
+        let shift = (-unbiased - 1) as u32;
+        if shift > 24 {
+            return Some(sign);
+        }
+        let half = (sig >> (shift - 1)) & 1;
+        let sticky = sig & ((1u32 << (shift - 1)) - 1) != 0;
+        let mut mant = sig >> shift;
+        if half != 0 && (sticky || mant & 1 != 0) {
+            mant += 1;
+        }
+        Some(sign | mant as u16)
+    }
+}
+
+/// IEEE-754 binary16 -> binary32 decode (used by CPU reference checks).
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x03ff) as u32;
+    let mag = match exp {
+        0 => (frac as f32) * 2f32.powi(-24),
+        31 => {
+            let payload = f32::from_bits(sign | 0x7f80_0000 | (frac << 13));
+            return if frac == 0 {
+                payload
+            } else {
+                payload + f32::from_bits(frac << 13)
+            };
+        }
+        _ => ((0x400u32 | frac) as f32) * 2f32.powi(exp - 25),
+    };
+    f32::from_bits(sign | mag.to_bits())
+}
+
+/// Convert raw little-endian BF16 weights to little-endian F16 bytes.
+/// Returns `None` as soon as one element is non-finite or exceeds f16 range.
+pub fn bf16_bytes_to_f16_checked(bf16_bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bf16_bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bf16_bytes.len());
+    for pair in bf16_bytes.as_chunks::<2>().0 {
+        let u = (pair[0] as u32) | ((pair[1] as u32) << 8);
+        let bits = f32_to_f16_checked(bf16_widen(u))?;
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(values.len() * 2);
+        for &v in values {
+            out.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn f32_to_f16_exact_and_rejected_values() {
+        assert_eq!(f32_to_f16_checked(0.0), Some(0x0000));
+        assert_eq!(f32_to_f16_checked(-0.0), Some(0x8000));
+        assert_eq!(f32_to_f16_checked(1.0), Some(0x3c00));
+        assert_eq!(f32_to_f16_checked(-1.5), Some(0xbe00));
+        assert_eq!(f32_to_f16_checked(f32::from_bits(1)), Some(0x0000));
+        assert_eq!(f32_to_f16_checked(65504.0), Some(0x7bff));
+        assert_eq!(f32_to_f16_checked(-65504.0), Some(0xfbff));
+        for v in [65504.004f32, 65520.0, 7.44e4, f32::INFINITY, f32::NAN] {
+            assert_eq!(f32_to_f16_checked(v), None, "value {v:?}");
+            assert_eq!(f32_to_f16_checked(-v), None, "negative {v:?}");
+        }
+    }
+
+    #[test]
+    fn f32_to_f16_subnormals_and_ties() {
+        assert_eq!(f32_to_f16_checked(2f32.powi(-14)), Some(0x0400));
+        assert_eq!(f32_to_f16_checked(2f32.powi(-15)), Some(0x0200));
+        assert_eq!(f32_to_f16_checked(2f32.powi(-23)), Some(0x0002));
+        assert_eq!(f32_to_f16_checked(2f32.powi(-24)), Some(0x0001));
+        assert_eq!(f32_to_f16_checked(-2f32.powi(-24)), Some(0x8001));
+        assert_eq!(f32_to_f16_checked(2f32.powi(-25)), Some(0x0000));
+        // Tie between 1.0 and 1+2^-9: round to even (1.0).
+        assert_eq!(f32_to_f16_checked(1.0 + 2f32.powi(-11)), Some(0x3c00));
+        // Tie between 1+2^-10 and 1+2*2^-10: round to even (the latter).
+        assert_eq!(f32_to_f16_checked(1.0 + 3.0 * 2f32.powi(-11)), Some(0x3c02));
+        // A subnormal tie: 1.5 * 2^-24 rounds to the even 2 * 2^-24.
+        assert_eq!(f32_to_f16_checked(1.5 * 2f32.powi(-24)), Some(0x0002));
+    }
+
+    #[test]
+    fn f16_roundtrip_and_bf16_conversion() {
+        for bits in [
+            0x0000u16, 0x8000, 0x0001, 0x03ff, 0x0400, 0x3c00, 0xbe00, 0x7bff, 0xfbff,
+        ] {
+            let v = f16_to_f32(bits);
+            assert_eq!(f32_to_f16_checked(v), Some(bits));
+        }
+        assert!(f16_to_f32(0x7c00).is_infinite());
+        assert!(f16_to_f32(0xfc00).is_infinite());
+        assert!(f16_to_f32(0x7e00).is_nan());
+
+        let values = [
+            0.0f32,
+            -1.5,
+            1.0,
+            214.0,
+            -214.0,
+            2f32.powi(-14),
+            0.02 + 41.0 * 0.002,
+        ];
+        let bytes = bf16_bytes(&values);
+        let f16 = bf16_bytes_to_f16_checked(&bytes).expect("normal bf16 weights");
+        assert_eq!(f16.len(), bytes.len());
+        for (i, &v) in values.iter().enumerate() {
+            let bits = u16::from_le_bytes([f16[2 * i], f16[2 * i + 1]]);
+            assert_eq!(f16_to_f32(bits), bf16_widen((v.to_bits() >> 16) & 0xffff));
+        }
+        assert_eq!(bf16_bytes_to_f16_checked(&[1u8]), None);
+        let mut bad = bf16_bytes(&[1.0]);
+        bad.extend_from_slice(&bf16_bytes(&[7.44e4]));
+        assert_eq!(bf16_bytes_to_f16_checked(&bad), None);
+    }
 }

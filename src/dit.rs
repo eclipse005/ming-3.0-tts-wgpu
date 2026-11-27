@@ -99,71 +99,6 @@ pub struct DitEngine {
     ops: Rc<Ops>,
 }
 
-/// Host fallback for the grouped GPT-J RoPE attention used only by the
-/// hypothetical `t > 6` path. Production DiT/Aggregator calls use the fused
-/// GPU kernel directly.
-fn grouped_rope_attend_cpu(
-    qkv: &[f32],
-    cos: &[f32],
-    sin: &[f32],
-    t: usize,
-    group: usize,
-    heads: usize,
-) -> Vec<f32> {
-    let dim = 64;
-    let hstride = heads * dim;
-    let stride = 3 * hstride;
-    let scale = 1.0 / (dim as f32).sqrt();
-    let mut q = qkv.to_vec();
-    for row in 0..t {
-        let pos = (row % group) * 32;
-        for head in 0..heads {
-            let base = row * stride + head * dim;
-            for i in 0..32 {
-                let a = base + 2 * i;
-                let c = cos[pos + i];
-                let s = sin[pos + i];
-                let x0 = q[a];
-                let x1 = q[a + 1];
-                q[a] = x0 * c - x1 * s;
-                q[a + 1] = x1 * c + x0 * s;
-            }
-        }
-    }
-    let mut y = vec![0.0f32; t * hstride];
-    for row in 0..t {
-        let gbase = (row / group) * group;
-        for head in 0..heads {
-            let qb = row * stride + head * dim;
-            let mut scores = vec![0.0f32; group];
-            for (kp, score) in scores.iter_mut().enumerate() {
-                let kb = (gbase + kp) * stride + hstride + head * dim;
-                let mut s = 0.0;
-                for i in 0..32 {
-                    let c = cos[kp * 32 + i];
-                    let sn = sin[kp * 32 + i];
-                    let k0 = qkv[kb + 2 * i];
-                    let k1 = qkv[kb + 2 * i + 1];
-                    s += q[qb + 2 * i] * (k0 * c - k1 * sn)
-                        + q[qb + 2 * i + 1] * (k1 * c + k0 * sn);
-                }
-                *score = s * scale;
-            }
-            let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let ex: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
-            let den: f32 = ex.iter().sum();
-            for d in 0..dim {
-                let mut acc = 0.0;
-                for (kp, w) in ex.iter().enumerate() {
-                    acc += w * qkv[(gbase + kp) * stride + 2 * hstride + head * dim + d];
-                }
-                y[row * hstride + head * dim + d] = acc / den;
-            }
-        }
-    }
-    y
-}
-
 /// EPSS timesteps and Euler steps for n=10, sway coef -1.0 (f32 math like
 /// torch). Kept in one place so the host reference and the GPU precompute
 /// cannot drift apart.
@@ -308,7 +243,7 @@ impl DitEngine {
     }
 
     fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
-        self.ops.linear(lin, x, t)
+        self.ops.linear_big(lin, x, t)
     }
 
     fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> BufRef {
@@ -370,27 +305,26 @@ impl DitEngine {
             return Ok(h);
         }
 
-        // Fallback for hypothetical longer sequences. This path is not used by
-        // Ming-0.5b and intentionally allocates ordinary scratch; no KV cache.
+        // Grouped fallback for longer sequences: same 100% GPU path, no
+        // host round-trip. Applies whenever rows split into equal groups.
+        let g = group.max(2);
+        if !t.is_multiple_of(g) {
+            bail!("unsupported sequence length {t} for group {group}");
+        }
         let mut h = BufRef::Owned(seq.clone());
         for b in blocks {
             let a = self.rms(&h, &b.n1, t);
             let qkv = self.mrow(&b.qkv, &a, t)?;
-            let hstride = XHEADS * 64;
-            let stride = 3 * hstride;
-            let mut attn = vec![0.0f32; t * hstride];
-            let cos = self.gpu.read_f32(&self.rope.cos, 512 * 32)?;
-            let sin = self.gpu.read_f32(&self.rope.sin, 512 * 32)?;
-            let qkv_host = self.gpu.read_f32(&qkv, t * stride)?;
-            let want = grouped_rope_attend_cpu(&qkv_host, &cos, &sin, t, group.max(2), XHEADS);
-            attn.copy_from_slice(&want);
-            let attn_buf = self.gpu.upload_f32(&attn, "x.attn.fallback");
-            let o = self.mrow(&b.o, &attn_buf, t)?;
+            let attn = BufRef::Pooled(self.gpu.alloc_scratch((t * XH * 4) as u64, "x.attn"));
+            self.ops.small_group_rope_attend_into(
+                &qkv, &self.rope.cos, &self.rope.sin, &attn, t, g, XHEADS,
+            );
+            let o = self.mrow(&b.o, &attn, t)?;
             h = self.add(&h, &o, t * XH);
             let a2 = self.rms(&h, &b.n2, t);
             let fi = self.mrow(&b.ff_in, &a2, t)?;
-            let g = self.gelu(&fi, t * XFF);
-            let fo = self.mrow(&b.ff_out, &g, t)?;
+            let g_act = self.gelu(&fi, t * XFF);
+            let fo = self.mrow(&b.ff_out, &g_act, t)?;
             h = self.add(&h, &fo, t * XH);
         }
         Ok(h)
@@ -486,6 +420,27 @@ impl DitEngine {
         let xb = self.gpu.upload_f32(latent, "agg.latent");
         self.agg_forward_dev(&xb, &self.scratch.agg_out)?;
         self.gpu.read_f32(&self.scratch.agg_out, 896)
+    }
+
+    /// Batch of `n` aggregator forwards with one device upload and one readback.
+    pub fn agg_forward_batch(&self, latents: &[f32], n: usize) -> Result<Vec<f32>> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n == 1 {
+            return self.agg_forward(latents);
+        }
+        if latents.len() != n * ZC {
+            bail!("agg batch expects {} latents, got {}", n * ZC, latents.len());
+        }
+        let lat_buf = self.gpu.upload_f32(latents, "agg.batch.lat");
+        let xn = self.mrow(&self.agg_x_emb, &lat_buf, n)?;
+        let seq = self.ops.pack_agg_batch(&self.agg_word, &xn, n, XH);
+        let h = self.blocks_forward(&self.agg_blocks, &seq, 2 * n, 2)?;
+        let even = self.ops.extract_strided_rows(&h, n, XH, 2, 0);
+        let z = self.rms(&even, &self.agg_fin_norm, n);
+        let out = self.mrow(&self.agg_fin_lin, &z, n)?;
+        self.gpu.read_f32(&out, n * 896)
     }
 
     /// Stage-by-stage bisect variant of dit_forward (parity diagnostics).

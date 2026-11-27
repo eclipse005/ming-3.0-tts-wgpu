@@ -14,6 +14,7 @@ use crate::ops::{AttendParams, KvCache, Lin, Ops, QwenLayer};
 use crate::qwen_lm::{HEAD_DIM, HIDDEN, KV_CAP, KV_HEADS, Q_HEADS, ROPE_THETA};
 use crate::weights::Weights;
 use anyhow::Result;
+use rayon::prelude::*;
 use rustfft::num_complex::Complex32;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -39,17 +40,34 @@ pub struct VaeDecoder {
 impl VaeDecoder {
     pub fn load(gpu: Gpu, ops: Rc<Ops>, w: &Weights) -> Result<Self> {
         let p = |name: &str| w.get(name);
+        let f16w = ops.use_f16();
         let lin = |base: &str, rows: usize, inf: usize| -> Result<Lin> {
-            Lin::load(&gpu, w, base, rows, inf)
+            Lin::load_with_f16(&gpu, w, base, rows, inf, f16w)
         };
         let qlayer = |base: &str| -> Result<QwenLayer> {
             Ok(QwenLayer {
-                q: lin(&format!("{base}.self_attn.q_proj"), HIDDEN, HIDDEN)?,
-                k: lin(&format!("{base}.self_attn.k_proj"), KV_HEADS * HEAD_DIM, HIDDEN)?,
-                v: lin(&format!("{base}.self_attn.v_proj"), KV_HEADS * HEAD_DIM, HIDDEN)?,
+                qkv: Lin::load_concat_with_f16(
+                    &gpu,
+                    w,
+                    &[
+                        (&format!("{base}.self_attn.q_proj"), HIDDEN),
+                        (&format!("{base}.self_attn.k_proj"), KV_HEADS * HEAD_DIM),
+                        (&format!("{base}.self_attn.v_proj"), KV_HEADS * HEAD_DIM),
+                    ],
+                    HIDDEN,
+                    f16w,
+                )?,
                 o: lin(&format!("{base}.self_attn.o_proj"), HIDDEN, HIDDEN)?,
-                gate: lin(&format!("{base}.mlp.gate_proj"), MLP_DIM, HIDDEN)?,
-                up: lin(&format!("{base}.mlp.up_proj"), MLP_DIM, HIDDEN)?,
+                gate_up: Lin::load_concat_with_f16(
+                    &gpu,
+                    w,
+                    &[
+                        (&format!("{base}.mlp.gate_proj"), MLP_DIM),
+                        (&format!("{base}.mlp.up_proj"), MLP_DIM),
+                    ],
+                    HIDDEN,
+                    f16w,
+                )?,
                 down: lin(&format!("{base}.mlp.down_proj"), HIDDEN, MLP_DIM)?,
                 n1: gpu.upload_f32(&p(&format!("{base}.input_layernorm.weight"))?.to_f32()?, "dec.n1"),
                 n2: gpu.upload_f32(&p(&format!("{base}.post_attention_layernorm.weight"))?.to_f32()?, "dec.n2"),
@@ -83,10 +101,6 @@ impl VaeDecoder {
         self.ops.linear_big(lin, x, t)
     }
 
-    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> BufRef {
-        self.ops.silu_mul(g, u, n)
-    }
-
     fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> BufRef {
         self.ops.add(a, b, n)
     }
@@ -99,9 +113,8 @@ impl VaeDecoder {
         let cap = kv.cap;
         for layer in layers {
             let a = self.rms(&h, &layer.n1, t);
-            let q = self.mrow(&layer.q, &a, t)?;
-            let k = self.mrow(&layer.k, &a, t)?;
-            let v = self.mrow(&layer.v, &a, t)?;
+            let qkv = self.mrow(&layer.qkv, &a, t)?;
+            let (q, k, v) = self.ops.split_qkv(&qkv, t, HIDDEN, KV_HEADS * HEAD_DIM);
             self.ops.rope(&kv.rope, &q, Q_HEADS, 0, 0, t);
             self.ops.rope(&kv.rope, &k, KV_HEADS, 0, 0, t);
             let kc = &kv.k;
@@ -119,28 +132,21 @@ impl VaeDecoder {
             let o = self.mrow(&layer.o, &attn, t)?;
             h = self.add(&h, &o, t * HIDDEN);
             let a2 = self.rms(&h, &layer.n2, t);
-            let g = self.mrow(&layer.gate, &a2, t)?;
-            let up = self.mrow(&layer.up, &a2, t)?;
-            let sil = self.silu_mul(&g, &up, t * MLP_DIM);
+            let gu = self.mrow(&layer.gate_up, &a2, t)?;
+            let sil = self.ops.silu_mul_packed(&gu, t, MLP_DIM);
             let d = self.mrow(&layer.down, &sil, t)?;
             h = self.add(&h, &d, t * HIDDEN);
         }
         Ok(h)
     }
 
-    fn fc1_out(&self, latent: &[f32], t_lat: usize) -> Result<Vec<f32>> {
-        let x = self.gpu.upload_f32(latent, "dec.latent");
-        let e = self.mrow(&self.fc1, &x, t_lat)?;
-        self.gpu.read_f32(&e, t_lat * HIDDEN)
-    }
-
     /// Latent [t_lat, 64] -> waveform.
     pub fn decode(&self, latent: &[f32], t_lat: usize) -> Result<Vec<f32>> {
-        let e = self.fc1_out(latent, t_lat)?;
-        let up = linear_upsample(&e, t_lat, HIDDEN, UPSAMPLE);
+        let x = self.gpu.upload_f32(latent, "dec.latent");
+        let e = self.mrow(&self.fc1, &x, t_lat)?;
+        let ub = self.ops.linear_upsample(&e, t_lat, HIDDEN, UPSAMPLE);
         let t = t_lat * UPSAMPLE;
-        let ub = self.gpu.upload_f32(&up, "dec.up");
-        let h = self.stack(&self.dec, BufRef::Owned(ub), t)?;
+        let h = self.stack(&self.dec, ub, t)?;
         let z = self.rms(&h, &self.dec_norm, t);
         if std::env::var("MING_NAN_TRACE").is_ok() {
             if let Ok(v) = self.gpu.read_f32(&z, t * HIDDEN) {
@@ -159,38 +165,19 @@ impl VaeDecoder {
             println!("    [nan] vae.spec       nan={nan} absmax={max:.4e} mean={mean:.4e}");
         }
         let bins = self.istft.n_bins();
-        let mut cplx = Vec::with_capacity(t * bins);
-        for row in 0..t {
-            let base = row * self.head.rows;
-            for k in 0..bins {
+        let spec_stride = self.head.rows;
+        let mut cplx = vec![Complex32::new(0.0, 0.0); t * bins];
+        cplx.par_chunks_mut(bins).enumerate().for_each(|(row, dst)| {
+            let base = row * spec_stride;
+            for (k, out) in dst.iter_mut().enumerate() {
                 let m = spec[base + k];
                 let mag = if m > 4.6051702 { 100.0 } else { m.exp().min(100.0) };
                 let ph = spec[base + bins + k];
-                cplx.push(Complex32::new(mag * ph.cos(), mag * ph.sin()));
+                *out = Complex32::new(mag * ph.cos(), mag * ph.sin());
             }
-        }
+        });
         Ok(self.istft.forward(&cplx, t))
     }
 
     // ---- bisect helpers (parity diagnostics) ----
-}
-
-fn linear_upsample(x: &[f32], t_in: usize, ch: usize, scale: usize) -> Vec<f32> {
-    let t_out = t_in * scale;
-    let mut y = vec![0f32; t_out * ch];
-    let ratio = t_in as f64 / t_out as f64;
-    for d in 0..t_out {
-        let mut src = ratio * (d as f64 + 0.5) - 0.5;
-        if src < 0.0 {
-            src = 0.0;
-        }
-        let i0 = (src.floor() as usize).min(t_in - 1);
-        let i1 = if i0 + 1 < t_in { i0 + 1 } else { i0 };
-        let l1 = (src - i0 as f64) as f32;
-        let l0 = 1.0 - l1;
-        for c in 0..ch {
-            y[d * ch + c] = x[i0 * ch + c] * l0 + x[i1 * ch + c] * l1;
-        }
-    }
-    y
 }

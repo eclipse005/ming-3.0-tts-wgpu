@@ -36,127 +36,146 @@ fn main(
 }
 "#;
 
-/// GQA attention for one query token per (head, token) workgroup.
-/// K/V caches: [n_kv_heads * cap * 64] f32, head-major (cap comes from the
-/// uniform, so the same kernel serves every stack regardless of its cache size).
-/// Causal: query at position q_pos_base + t attends 0..=q_pos_base + t.
-pub const ATTEND: &str = r#"
-struct Params {
-    t_q: u32,          // number of query tokens
+/// Tiled online-softmax attention with unbounded context length.
+/// The original kernel kept all scores in 512-slot workgroup scratch ("the"
+/// old 512-token limit); this one owns 16 positions at a time, so the only
+/// bound is the KV cache capacity. f32 state is rescaled once per tile.
+fn flash_attention_template(subgroup: bool) -> String {
+    let builtins = if subgroup {
+        "    @builtin(subgroup_size) sg_size: u32,\n    @builtin(subgroup_invocation_id) sg_id: u32,\n"
+    } else {
+        ""
+    };
+    let shared = if subgroup {
+        "var<workgroup> q_sh: array<f32, 64>;\nvar<workgroup> k_tile: array<array<f32, 64>, 16>;\nvar<workgroup> sc: array<f32, 16>;\n"
+    } else {
+        "var<workgroup> q_sh: array<f32, 64>;\nvar<workgroup> k_tile: array<array<f32, 64>, 16>;\nvar<workgroup> sc: array<f32, 16>;\nvar<workgroup> red: array<f32, 64>;\n"
+    };
+    let tile_setup = if subgroup {
+        "    let sub = sg_id % 4u;\n    let row_j = (lid.x / sg_size) * (sg_size / 4u) + sg_id / 4u;\n"
+    } else {
+        "    let sub = d % 4u;\n    let row_j = d / 4u;\n"
+    };
+    let tile_reduce = if subgroup {
+        r#"    var part = 0.0;
+    if (row_j < tile_n) {
+        let dd0 = sub * 16u;
+        for (var k = 0u; k < 16u; k = k + 1u) {
+            part = part + q_sh[dd0 + k] * k_tile[row_j][dd0 + k];
+        }
+    }
+    part = part + subgroupShuffleXor(part, 2u);
+    part = part + subgroupShuffleXor(part, 1u);
+    if (sub == 0u && row_j < tile_n) { sc[row_j] = part * p.scale; }
+    workgroupBarrier();
+"#
+    } else {
+        r#"    var part = 0.0;
+    if (row_j < tile_n) {
+        let dd0 = sub * 16u;
+        for (var k = 0u; k < 16u; k = k + 1u) {
+            part = part + q_sh[dd0 + k] * k_tile[row_j][dd0 + k];
+        }
+    }
+    red[d] = part;
+    workgroupBarrier();
+    if (sub < 2u) { red[d] = red[d] + red[d + 2u]; }
+    workgroupBarrier();
+    if (sub == 0u && row_j < tile_n) { sc[row_j] = (red[d] + red[d + 1u]) * p.scale; }
+    workgroupBarrier();
+"#
+    };
+    format!(
+        r#"struct Params {{
+    t_q: u32,
     q_pos_base: u32,
     heads_per_kv: u32,
     scale: f32,
-    full: u32,         // 1 = bidirectional: every row attends 0..=qpos_max
+    full: u32,
     qpos_max: u32,
-    stride: u32,       // q/y row stride in f32 (hidden size)
-    window: u32,       // sliding window (0 = full causal from position 0)
-    cap: u32,          // per-head KV cache capacity in tokens
-    group: u32,        // 0 = one sequence; n = rows are n independent n-token
-                       //     sequences packed back to back (CFG batching)
-}
+    stride: u32,
+    window: u32,
+    cap: u32,
+    group: u32,
+}}
 @group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage, read> q: array<f32>;   // [T, 896]
-@group(0) @binding(2) var<storage, read> kc: array<f32>;  // [n_kv*512*64]
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> kc: array<f32>;
 @group(0) @binding(3) var<storage, read> vc: array<f32>;
-@group(0) @binding(4) var<storage, read_write> y: array<f32>; // [T, 896]
-// Scratch is indexed by (pos - lo), NOT by absolute position: with a sliding
-// window only `window` positions are ever live, while absolute positions run
-// to the length of the utterance. Indexing by pos made the VAE decoder (window
-// 64, but 640+ frames of audio) write past these arrays -- silently, since
-// wgpu does not bounds-check workgroup storage.
-var<workgroup> sc: array<f32, 512>;
-var<workgroup> wgt: array<f32, 512>;
-var<workgroup> red: array<f32, 64>;
-
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+{shared}
 @compute @workgroup_size(64)
 fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
-) {
+{builtins}) {{
     let head = wg.x;
     let t = wg.y;
+    let d = lid.x;
     let kvh = head / p.heads_per_kv;
     var qpos = p.q_pos_base + t;
-    if (p.full > 0u) { qpos = p.qpos_max; }
+    if (p.full > 0u) {{ qpos = p.qpos_max; }}
     var lo = select(0u, max(qpos, p.window - 1u) - (p.window - 1u), p.window > 0u);
-    if (p.group > 0u) {
-        // row t belongs to group (t / group); it attends only its own slice
+    if (p.group > 0u) {{
         let g = t / p.group;
         lo = g * p.group;
         qpos = lo + p.group - 1u;
-    }
+    }}
     let qbase = t * p.stride + head * 64u;
     let kbase = kvh * p.cap * 64u;
-    let d = lid.x;
-
-    // scores for positions lo..=qpos (each lane owns pos d, d+64, ...)
-    var pmax = -3.0e38;
-    var pos = d;
-    loop {
-        if (pos > qpos) { break; }
-        if (pos >= lo) {
-            var s = 0.0;
-            var dd = 0u;
-            loop {
-                if (dd >= 64u) { break; }
-                s = s + q[qbase + dd] * kc[kbase + pos * 64u + dd];
-                dd = dd + 1u;
-            }
-            s = s * p.scale;
-            sc[pos - lo] = s;
-            pmax = max(pmax, s);
-        }
-        pos = pos + 64u;
-    }
-    red[d] = pmax;
+    q_sh[d] = q[qbase + d];
     workgroupBarrier();
-    var s2 = 32u;
-    loop {
-        if (s2 == 0u) { break; }
-        if (d < s2) { red[d] = max(red[d], red[d + s2]); }
+    var m: f32 = -3.0e38;
+    var l: f32 = 0.0;
+    var acc: f32 = 0.0;
+    var base = lo;
+    loop {{
+        if (base > qpos) {{ break; }}
+        let tile_n = min(16u, qpos - base + 1u);
+        for (var j = 0u; j < tile_n; j = j + 1u) {{
+            k_tile[j][d] = kc[kbase + (base + j) * 64u + d];
+        }}
         workgroupBarrier();
-        s2 = s2 / 2u;
-    }
-    let m = red[0];
-
-    // weights + sum
-    var psum = 0.0;
-    pos = d;
-    loop {
-        if (pos > qpos) { break; }
-        if (pos >= lo) {
-            let wv = exp(sc[pos - lo] - m);
-            wgt[pos - lo] = wv;
-            psum = psum + wv;
-        }
-        pos = pos + 64u;
-    }
-    red[d] = psum;
-    workgroupBarrier();
-    s2 = 32u;
-    loop {
-        if (s2 == 0u) { break; }
-        if (d < s2) { red[d] = red[d] + red[d + s2]; }
+        // 4 lanes cooperate on a score row. The subgroup mapping keeps each
+        // 4-lane group inside one subgroup for sg_size in {{8,16,32,64}}.
+{tile_setup}{tile_reduce}        var tile_max = sc[0];
+        for (var j = 1u; j < tile_n; j = j + 1u) {{
+            tile_max = max(tile_max, sc[j]);
+        }}
+        let new_m = max(m, tile_max);
+        let alpha = select(exp(m - new_m), 0.0, l == 0.0);
+        acc = acc * alpha;
+        l = l * alpha;
+        m = new_m;
+        for (var j = 0u; j < tile_n; j = j + 1u) {{
+            let wv = exp(sc[j] - m);
+            l = l + wv;
+            acc = acc + wv * vc[kbase + (base + j) * 64u + d];
+        }}
         workgroupBarrier();
-        s2 = s2 / 2u;
-    }
-    let denom = red[0];
-
-    // weighted V sum: lane d owns output dims d (d < 64)
-    var acc = 0.0;
-    pos = lo;
-    loop {
-        if (pos > qpos) { break; }
-        acc = acc + wgt[pos - lo] * vc[kbase + pos * 64u + d];
-        pos = pos + 1u;
-    }
-    y[qbase + d] = acc / denom;
+        base = base + 16u;
+    }}
+    y[qbase + d] = acc / l;
+}}
+"#,
+        shared = shared,
+        builtins = builtins,
+        tile_setup = tile_setup,
+        tile_reduce = tile_reduce,
+    )
 }
-"#;
+
+pub fn flash_attention_f32(subgroup: bool) -> String {
+    flash_attention_template(subgroup)
+}
+
+pub fn flash_attention_sg_f32() -> String {
+    flash_attention_template(true)
+}
 
 /// Scalar attention for software adapters (DX12 WARP / lavapipe).
 ///
-/// Same maths as [ATTEND], but it deliberately avoids the two tree
+/// Same maths as the original flash attention, but it deliberately avoids the tree
 /// reductions: some software rasterisers mis-execute workgroupBarrier inside
 /// a loop and then read uninitialised scratch, which showed up as all-NaN
 /// attention rows on WARP while q/k/v and the RMSNorm (unrolled barriers) were
