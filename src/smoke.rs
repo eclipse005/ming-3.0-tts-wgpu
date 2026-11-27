@@ -164,3 +164,206 @@ fn prompt_layout_matches_reference() {
         "the 42 latent rows must be audioPatch ids"
     );
 }
+
+/// 20-case character-for-character parity corpus dumped from upstream
+/// `Ming-3.0-tts` (`a39b806`: `frontend/text_processing.py` + `TalkerTN` +
+/// `EntityNormalizer`).
+#[test]
+fn upstream_text_and_tn_parity() {
+    type Case<'a> = (&'a str, Option<&'a str>, &'a str, &'a str, &'a [&'a str]);
+    let cases: &[Case<'_>] = &[
+        (
+            "TTS",
+            None,
+            "价格是 350 元，2026 年 11 月 1 日，增长 12.5%。",
+            "价格是 三百五十元,二零二六年 十一月 一日,增长 百分之十二点五。",
+            &[
+                "价格是 三百五十元,二零二六年 十一月 一日,",
+                "增长 百分之十二点五。",
+            ],
+        ),
+        (
+            "TTS",
+            None,
+            "EUR 100 等于 $108.50，预算在 $10-$20 之间。",
+            "一百欧元 等于一百零八点五零美元,预算在十美元至二十美元 之间。",
+            &[
+                "一百欧元 等于一百零八点五零美元,",
+                "预算在十美元至二十美元 之间。",
+            ],
+        ),
+        (
+            "TTS",
+            None,
+            "今天气温 36.5°C，面积 120㎡，速度 100km/h，网速 50Mbps。",
+            "今天气温 三十六点五摄氏度,面积 一百二十平方米,速度 每小时一百千米,网速 每秒五十兆比特。",
+            &[
+                "今天气温 三十六点五摄氏度,面积 一百二十平方米,",
+                "速度 每小时一百千米,网速 每秒五十兆比特。",
+            ],
+        ),
+        (
+            "TTS",
+            None,
+            "发布时间 2026-11-27T08:30:00+08:00，会议 09:00-11:30。",
+            "发布时间 二零二六年十一月二十七日八点三十分协调世界时加八小时,会议 九点至十一点三十分。",
+            &[
+                "发布时间 二零二六年十一月二十七日八点三十分协调世界时加八小时,",
+                "会议 九点至十一点三十分。",
+            ],
+        ),
+        (
+            "TTS",
+            None,
+            "2000年发生了大事，经历了2000年，在2000年后，2000年后，经历了2000年10月的风暴。",
+            "二零零零年发生了大事,经历了两千年,在二零零零年后,两千年后,经历了二零零零年十月的风暴。",
+            &[
+                "二零零零年发生了大事,经历了两千年,在二零零零年后,",
+                "两千年后,经历了二零零零年十月的风暴。",
+            ],
+        ),
+        (
+            "TTS",
+            None,
+            "手机号：13800138000，邮编 100080，订单号: 2026001。",
+            "手机号:幺三八零零幺三八零零零,邮编一零零零八零,订单号:二零二六零零一。",
+            &[
+                "手机号:幺三八零零幺三八零零零,邮编一零零零八零,",
+                "订单号:二零二六零零一。",
+            ],
+        ),
+        (
+            "TTS",
+            None,
+            "版本 v2.1.3，服务器 192.168.1.1，比例 3‰ 和 5‱。",
+            "版本 v二点一点三,服务器 幺九二点幺六八点幺点幺,比例 千分之三和 万分之五。",
+            &[
+                "版本 v二点一点三,服务器 幺九二点幺六八点幺点幺,",
+                "比例 千分之三和 万分之五。",
+            ],
+        ),
+        (
+            "TTS",
+            None,
+            "公式 $a^2 + b^2 = c^2$，计算 3+4=7，范围 10-20，语言 C++ 和 C#。",
+            "公式a的二次方加b的二次方等于c的二次方,计算 三加四等于七,范围 十至二十,语言 C加加和 C井号。",
+            &[
+                "公式a的二次方加b的二次方等于c的二次方,",
+                "计算 三加四等于七,范围 十至二十,语言 C加加和 C井号。",
+            ],
+        ),
+        (
+            "TTS",
+            None,
+            "编号 ① 到 ⑤，章节 Ⅳ，科学计数 1.5e-3，型号 T-800 和 GPT-4o。",
+            "编号一到五,章节四,科学计数 一点五乘以十的负三次方,型号 T-800 和 GPT-4o。",
+            &[
+                "编号一到五,章节四,科学计数 一点五乘以十的负三次方,",
+                "型号 T-800 和 GPT-4o。",
+            ],
+        ),
+        (
+            "TTS",
+            None,
+            "请访问 https://example.com/a(b).html，联系 test@example.com。",
+            "请访问 https://example.com/a(b).html,联系 test@example.com。",
+            &["请访问 https://example.com/a(b).html,联系 test@example.com。"],
+        ),
+        (
+            "TTS",
+            None,
+            "**重点**请看 [文档](https://a.com/x(1)) 以及 [Laughter] (笑声) 和 `code`。",
+            "重点请看文档以及[Laughter](笑声)和 code。",
+            &["重点请看文档以及[Laughter](笑声)和 code。"],
+        ),
+        (
+            "TTS",
+            Some("en"),
+            "Price is $3.50 or EUR 100, speed 100km/h, 1st place on 2026-11-27.",
+            "Price is three point five zero dollars or one hundred euros, speed one hundred kilometers per hour, first place on November twenty seventh, two thousand twenty six.",
+            &[
+                "Price is three point five zero dollars or one hundred euros, speed one hundred kilometers per hour, first place on November twenty seventh,",
+                "two thousand twenty six.",
+            ],
+        ),
+        (
+            "TTS",
+            Some("en"),
+            "Dr. Smith lives in the U.S.A. and paid $1,234.56 for 1 meter and 2 feet!",
+            "doctor Smith lives in the USA and paid one thousand, two hundred thirty four point five six dollars for one meter and two feet!",
+            &["doctor Smith lives in the USA and paid one thousand, two hundred thirty four point five six dollars for one meter and two feet!"],
+        ),
+        (
+            "TTS",
+            Some("en"),
+            "Meeting at 2026-11-27T08:30:00Z, call phone number +1 555-1234, C++ and C#.",
+            "Meeting at November twenty seventh, two thousand twenty six at eight hours thirty minutes and zero seconds UTC, call phone number plus one five five five one two three four, C plus plus and C sharp.",
+            &[
+                "Meeting at November twenty seventh, two thousand twenty six at eight hours thirty minutes and zero seconds UTC,",
+                "call phone number plus one five five five one two three four, C plus plus and C sharp.",
+            ],
+        ),
+        (
+            "TTS",
+            Some("en"),
+            "Value is 1.5e-3, 3/4 cup, 2 1/2 miles, 50% off, range 10-20.",
+            "Value is one point five times ten to the power of negative three, three quarters cup, two and a half miles, fifty percent off, range ten to twenty.",
+            &[
+                "Value is one point five times ten to the power of negative three, three quarters cup,two and a half miles,",
+                "fifty percent off,range ten to twenty.",
+            ],
+        ),
+        (
+            "DIALECT",
+            None,
+            "今天花了350元，我们去饮茶吧",
+            "今天花了350元，我们去饮茶吧",
+            &["今天花了350元，我们去饮茶吧"],
+        ),
+        (
+            "MULTILINGUAL",
+            Some("ja"),
+            "今日は350円でした。",
+            "今日は350円でした。",
+            &["今日は350円でした。"],
+        ),
+        (
+            "TTS",
+            None,
+            "价格是350元，[Laughter]今天天气真不错。",
+            "价格是三百五十元,[Laughter]今天天气真不错。",
+            &["价格是三百五十元,[Laughter]今天天气真不错。"],
+        ),
+        (
+            "TTS",
+            None,
+            "Hello Mr. Smith! Visit https://foo.bar/baz. Then check 3.14 and U.S.A. today, please.",
+            "Hello Mister Smith! Visit https://foo.bar/baz. Then check three point one four and USA today, please.",
+            &["Hello Mister Smith! Visit https://foo.bar/baz. Then check three point one four and USA today, please."],
+        ),
+        (
+            "TTS",
+            None,
+            "人工智能正在深刻改变语音交互体验，端侧推理引擎需要在保持高自然度的同时兼顾跨平台显卡兼容性和低延迟表现，这是我们当前重点优化的方向。",
+            "人工智能正在深刻改变语音交互体验,端侧推理引擎需要在保持高自然度的同时兼顾跨平台显卡兼容性和低延迟表现,这是我们当前重点优化的方向。",
+            &[
+                "人工智能正在深刻改变语音交互体验,",
+                "端侧推理引擎需要在保持高自然度的同时兼顾跨平台显卡兼容性和低延迟表现,",
+                "这是我们当前重点优化的方向。",
+            ],
+        ),
+    ];
+
+    for (idx, (task, lang, input, want_prep, want_frags)) in cases.iter().enumerate() {
+        let got_prep = crate::synth::prepare_text_str(input, task, *lang, false)
+            .unwrap_or_else(|e| panic!("case {idx:02} failed: {e:#}"));
+        assert_eq!(got_prep, *want_prep, "case {idx:02} prepare_text mismatch");
+        let got_frags = crate::synth::split_text_fragments(&got_prep, 24)
+            .unwrap_or_else(|e| panic!("case {idx:02} split failed: {e:#}"));
+        assert_eq!(
+            got_frags.iter().map(String::as_str).collect::<Vec<_>>(),
+            *want_frags,
+            "case {idx:02} split_text mismatch"
+        );
+    }
+}

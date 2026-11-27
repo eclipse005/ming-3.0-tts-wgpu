@@ -51,7 +51,7 @@ pub const PARALINGUISTIC_TAGS: [&str; 14] = [
 // ---------------------------------------------------------------------------
 
 /// str.isspace(): Unicode White_Space plus U+001C..U+001F (bidi class B/S).
-fn py_isspace(c: char) -> bool {
+pub(crate) fn py_isspace(c: char) -> bool {
     matches!(c,
         '\u{0009}'..='\u{000D}'
         | '\u{001C}'..='\u{001F}'
@@ -456,7 +456,7 @@ fn py_is_decimal(c: char) -> bool {
 
 /// Python str.isalnum() (categories L* plus N* and the Other_Alphabetic
 /// marks Python excludes); used by add_period.
-fn py_isalnum(c: char) -> bool {
+pub(crate) fn py_isalnum(c: char) -> bool {
     in_code_point_ranges(&PY_ALNUM_RANGES, c as u32)
 }
 
@@ -519,9 +519,95 @@ fn strip_markdown_code(text: &str) -> String {
     text.replace('\x60', "")
 }
 
-/// Pre-process text: strip Markdown inline-code markers.
+/// Python `str.isprintable()` approximation: excludes control (`Cc`),
+/// non-space separators (`Zl`/`Zp`, handled separately via `py_isspace`),
+/// private-use (`Co`) and format characters (`Cf`, with ZWJ/ZWNJ allowed by
+/// caller).
+pub(crate) fn py_is_printable(c: char) -> bool {
+    if c == ' ' {
+        return true;
+    }
+    if c.is_control() || py_isspace(c) {
+        return false;
+    }
+    let u = c as u32;
+    let is_pua = (0xE000..=0xF8FF).contains(&u)
+        || (0xF0000..=0xFFFFD).contains(&u)
+        || (0x100000..=0x10FFFD).contains(&u);
+    let is_format = matches!(
+        u,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+    );
+    !(is_pua || is_format)
+}
+
+/// Remove Markdown wrappers while retaining their readable contents
+/// (`frontend/toolkit.py:preprosess_text`).
 pub fn preprosess_text(text: &str) -> String {
-    strip_markdown_code(text)
+    let fenced = regex::Regex::new(r"(?s)```[^\n`]*\n(.*?)```").unwrap();
+    let text = fenced.replace_all(text, "${1}").into_owned();
+    let text = strip_markdown_code(&text);
+
+    // Balance nested URL parentheses, and never interpret a literal model tag
+    // followed by a parenthesized phrase as a Markdown link.
+    let link_open = regex::Regex::new(r"!?\[([^\]\n]*)\]\(").unwrap();
+    let mut pieces = String::with_capacity(text.len());
+    let mut offset = 0usize;
+    let bytes = text.as_bytes();
+    for caps in link_open.captures_iter(&text) {
+        let m = caps.get(0).unwrap();
+        if m.start() < offset {
+            continue;
+        }
+        let mut depth: i32 = 1;
+        let mut end = m.end();
+        while end < bytes.len() && depth > 0 && bytes[end] != b'\n' {
+            if bytes[end] == b'\\' {
+                end = (end + 1).min(bytes.len());
+                if end < bytes.len() {
+                    let ch_len = text[end..].chars().next().map_or(1, char::len_utf8);
+                    end += ch_len;
+                }
+                continue;
+            }
+            if bytes[end] == b'(' {
+                depth += 1;
+            } else if bytes[end] == b')' {
+                depth -= 1;
+            }
+            end += 1;
+        }
+        if depth != 0 {
+            continue;
+        }
+        pieces.push_str(&text[offset..m.start()]);
+        let label = caps.get(1).unwrap().as_str();
+        let bracketed = format!("[{label}]");
+        if PARALINGUISTIC_TAGS.contains(&bracketed.as_str()) {
+            pieces.push_str(&text[m.start()..end]);
+        } else {
+            pieces.push_str(label);
+        }
+        offset = end;
+    }
+    pieces.push_str(&text[offset..]);
+
+    let heading = regex::Regex::new(r"(?m)^\s{0,3}#{1,6}[ \t]+").unwrap();
+    let text = heading.replace_all(&pieces, "").into_owned();
+    let bold = regex::Regex::new(r"(?s)\*\*(.+?)\*\*").unwrap();
+    bold.replace_all(&text, "${1}").into_owned()
 }
 
 /// frontend/text_segment_cut.py is_chinese: any U+4E00..U+9FFF.
@@ -590,7 +676,7 @@ fn is_combining_mark(c: char) -> bool {
 /// Canonical reordering of several combining marks on one starter is not
 /// implemented: it cannot change the counted characters for this corpus, and
 /// the corpus golden pins the decomposed-Latin and decomposed-Hangul cases.
-fn nfc(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn nfc(text: &str) -> std::borrow::Cow<'_, str> {
     let needs = text.chars().any(|c| {
         is_combining_mark(c)
             || ('\u{1100}'..='\u{1112}').contains(&c)
@@ -728,14 +814,19 @@ fn collapse_char_runs(text: &str, ch: char) -> String {
     out
 }
 
-/// Replace every character outside the TTS whitelist with ，, collapse the
-/// resulting runs, then strip.
+/// Retain printable Unicode, mapping whitespace to `' '` and keeping ZWJ/ZWNJ
+/// (`frontend/toolkit.py:fallback_replace_non_alnum`).
 pub fn fallback_replace_non_alnum(text: &str) -> String {
-    let mut replaced = String::with_capacity(text.len());
-    for c in text.chars() {
-        replaced.push(if is_fallback_allowed(c) { c } else { '，' });
+    let norm = nfc(text);
+    let mut out = String::with_capacity(norm.len());
+    for ch in norm.chars() {
+        if py_isspace(ch) {
+            out.push(' ');
+        } else if py_is_printable(ch) || matches!(ch, '\u{200C}' | '\u{200D}') {
+            out.push(ch);
+        }
     }
-    py_strip(&collapse_char_runs(&replaced, '，')).to_string()
+    out
 }
 
 /// Chinese punctuation as understood by chinese_punc_en2cn
@@ -1100,12 +1191,27 @@ pub fn chinese_punc_en2cn(text: &str) -> String {
     clean_text_formatting(&current)
 }
 
-/// Full normalisation pipeline: fallback whitelist, punctuation conversion,
-/// whitespace squeeze.
+/// Clean controls and whitespace without changing names or punctuation
+/// (`frontend/toolkit.py:normalize_text_kit`).
 pub fn normalize_text_kit(text: &str) -> String {
     let text = fallback_replace_non_alnum(text);
-    let text = chinese_punc_en2cn(&text);
     py_strip(&compress_py_whitespace(&text)).to_string()
+}
+
+/// Remove every inline paralinguistic tag from `text`.
+pub(crate) fn strip_paralinguistic_tags(text: &str) -> String {
+    let spans = find_tag_spans(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for (s, e) in spans {
+        out.push_str(&text[last..s]);
+        last = e;
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,7 +1348,7 @@ pub fn append_text_fragment(
     }
 }
 
-const CLAUSE_PUNCT: &str = "，、；。！？,;!?";
+const CLAUSE_PUNCT: &str = "，、；。！？,;.!?";
 
 /// re.fullmatch(clause_pattern, part) where
 /// clause_pattern = r'([，、；。！？,;!?]|\s+[-•·])'.
@@ -1349,8 +1455,7 @@ pub fn cut_text_by_semantic_length(text: &str, max_length: usize) -> Vec<String>
 }
 
 /// cut_text_by_semantic_length(text, max_semantic_length, min_tail_length):
-/// fragments only. The Python return value also carries calibrated positions;
-/// they do not influence the fragments, so the port returns just the strings.
+/// fragments only (`frontend/text_segment_cut.py`).
 pub fn cut_text_by_semantic_length_full(
     text: &str,
     max_semantic_length: usize,
@@ -1360,27 +1465,72 @@ pub fn cut_text_by_semantic_length_full(
         return Vec::new();
     }
 
-    const DOT_PLACEHOLDER: &str = "##DOT##";
-
-    // Protect decimal points and dotted abbreviations.
-    let mut processed = protect_decimal_pairs(text, DOT_PLACEHOLDER);
-    for _ in 0..3 {
-        processed = protect_acronym_pairs(&processed, DOT_PLACEHOLDER);
+    // Shield only punctuation inside structured tokens using unused PUA chars.
+    const PUNCT: [char; 9] = ['.', ',', ';', '!', '?', '，', '。', '！', '？'];
+    let mut shields: Vec<(char, char)> = Vec::with_capacity(PUNCT.len());
+    let mut next_pua = 0xE000u32;
+    for p in PUNCT {
+        while next_pua < 0xF900 {
+            let candidate = char::from_u32(next_pua).unwrap();
+            next_pua += 1;
+            if !text.contains(candidate) {
+                shields.push((p, candidate));
+                break;
+            }
+        }
     }
-    let processed = processed.replace('\n', " ").replace("。，", "。");
+    let shield_char = |c: char| -> char {
+        shields
+            .iter()
+            .find(|&&(orig, _)| orig == c)
+            .map_or(c, |&(_, rep)| rep)
+    };
+    let restore_str = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                shields
+                    .iter()
+                    .find(|&&(_, rep)| rep == c)
+                    .map_or(c, |&(orig, _)| orig)
+            })
+            .collect()
+    };
+
+    let structures = fancy_regex::Regex::new(
+        r"(?i:https?://|www\.)[^\s，。！？]+|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\d+(?:[.,]\d+)+|(?:[A-Za-z]\.){2,}|(?i:(?<![A-Za-z])(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc)\.)",
+    )
+    .unwrap();
+    let mut processed = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for m_res in structures.find_iter(text) {
+        let m = m_res.unwrap();
+        processed.push_str(&text[last..m.start()]);
+        let mut token = m.as_str();
+        let mut tail = String::new();
+        let low = token.to_ascii_lowercase();
+        if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("www.") {
+            while let Some(ch) = token.chars().last() {
+                if matches!(ch, '.' | ',' | ';' | '!' | '?') {
+                    tail.insert(0, ch);
+                    token = &token[..token.len() - ch.len_utf8()];
+                } else {
+                    break;
+                }
+            }
+        }
+        for c in token.chars() {
+            processed.push(shield_char(c));
+        }
+        processed.push_str(&tail);
+        last = m.end();
+    }
+    processed.push_str(&text[last..]);
 
     if get_semantic_length(&processed) <= max_semantic_length {
-        return vec![processed.replace(DOT_PLACEHOLDER, ".")];
+        return vec![text.to_string()];
     }
 
-    // Only used while processing; it does not affect the fragments.
-    let normalized = processed
-        .replace('.', "。")
-        .replace('!', "！")
-        .replace('?', "？")
-        .replace(',', "，");
-
-    let normalized_chars: Vec<char> = normalized.chars().collect();
+    let normalized_chars: Vec<char> = processed.chars().collect();
 
     // Stage 1: split into sentences.
     let mut sentences: Vec<String> = Vec::new();
@@ -1389,7 +1539,7 @@ pub fn cut_text_by_semantic_length_full(
     let mut start_idx = 0usize;
     for (i, &ch) in normalized_chars.iter().enumerate() {
         current_sentence.push(ch);
-        if matches!(ch, '。' | '！' | '？') {
+        if matches!(ch, '。' | '！' | '？' | '.' | '!' | '?') {
             let sentence = py_strip(&current_sentence).to_string();
             if !sentence.is_empty() {
                 sentences.push(sentence);
@@ -1402,13 +1552,6 @@ pub fn cut_text_by_semantic_length_full(
     if !current_sentence.is_empty() {
         sentences.push(py_strip(&current_sentence).to_string());
         sentence_positions.push((start_idx, normalized_chars.len()));
-        let last = sentences.len() - 1;
-        if !(sentences[last].ends_with('。')
-            || sentences[last].ends_with('！')
-            || sentences[last].ends_with('？'))
-        {
-            sentences[last].push('。');
-        }
     }
 
     // Stage 2/3: clauses, then fragments.
@@ -1422,7 +1565,7 @@ pub fn cut_text_by_semantic_length_full(
 
         for (i, &ch) in sentence_chars.iter().enumerate() {
             current_clause.push(ch);
-            if matches!(ch, '，' | ';' | '；') {
+            if matches!(ch, '，' | ',' | ';' | '；') {
                 let clause = py_strip(&current_clause).to_string();
                 if !clause.is_empty() && has_valid_content(&clause) {
                     clauses.push(clause);
@@ -1456,7 +1599,6 @@ pub fn cut_text_by_semantic_length_full(
 
             let clause_semantic_len = get_semantic_length(&clause);
 
-            // Short clauses are merged with the next one when it fits.
             if clause_semantic_len < min_tail_length && i + 1 < clauses.len() {
                 let next_clause = clauses[i + 1].clone();
                 let combined_clause = format!("{clause}{next_clause}");
@@ -1497,6 +1639,6 @@ pub fn cut_text_by_semantic_length_full(
 
     result_fragments
         .into_iter()
-        .map(|frag| frag.replace(DOT_PLACEHOLDER, "."))
+        .map(|frag| restore_str(&frag))
         .collect()
 }

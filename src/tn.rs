@@ -1,23 +1,19 @@
-//! Port of the reference text normaliser (`frontend/talker_tn`): the compiled
-//! pynini FSTs plus the Python glue (pre-processor, token parser).
-//!
-//! Reference pipeline:
-//!   TalkerPreProcessor -> (contains CJK) TalkerRE -> digit-hyphen -> zh tagger
-//!   -> TokenParser reorder -> zh verbalizer; otherwise the en_* FSTs.
-//!
-//! The FSTs ship as OpenFST binary files; `rustfst` reads and composes them, so
-//! the tag/verbalise step runs the same automaton the Python code runs.
-//!
-//! Still missing: the TalkerRE regex rule layer (re_utils/*) and number_en.py,
-//! which the reference applies before the FSTs for Chinese / non-Chinese text
-//! respectively. See PROGRESS 0.12.
+//! Port of the reference text normaliser (`frontend/talker_tn`):
+//! `TalkerPreProcessor` -> clause splitter with protected entity spans ->
+//! `EntityNormalizer` + shipped OpenFST (`zh_tn` / `en_tn`) automata ->
+//! `normalize_text_kit`.
 
+use std::cell::RefCell;
 
 use anyhow::{Context, Result};
+use fancy_regex::Regex;
 use rustfst::algorithms::compose::compose;
-use rustfst::algorithms::tr_sort;
 use rustfst::algorithms::tr_compares::ILabelCompare;
+use rustfst::algorithms::tr_sort;
 use rustfst::prelude::*;
+
+pub mod entities;
+pub mod number_en;
 
 /// Byte-string FST: one state per byte, ilabel == olabel == the byte.
 fn string_fst(text: &str) -> VectorFst<TropicalWeight> {
@@ -71,9 +67,6 @@ impl TnFst {
             .with_context(|| format!("read {prefix}_tagger.fst"))?;
         let mut verbalizer = VectorFst::<TropicalWeight>::read(format!("{prefix}_verbalizer.fst"))
             .with_context(|| format!("read {prefix}_verbalizer.fst"))?;
-        // Composition matches the first operand's olabel against the second's
-        // ilabel through arc-sorted matchers; pynini ships these FSTs sorted,
-        // but sorting again is cheap and removes any dependency on that.
         tr_sort(&mut tagger, ILabelCompare {});
         tr_sort(&mut verbalizer, ILabelCompare {});
         Ok(Self {
@@ -106,16 +99,29 @@ impl TnFst {
     }
 
     pub fn tag(&self, input: &str) -> Result<String> {
+        if input.is_empty() {
+            return Ok(String::new());
+        }
         Self::apply(&self.tagger, input)
     }
 
-    /// `reorder` is applied by the caller (pure string rewriting).
     pub fn verbalize(&self, reordered: &str) -> Result<String> {
+        if reordered.is_empty() {
+            return Ok(String::new());
+        }
         Self::apply(&self.verbalizer, reordered)
     }
 
-    pub fn ordertype(&self) -> &'static str {
-        self.ordertype
+    pub fn normalize(&self, input: &str) -> Result<String> {
+        if input.is_empty() {
+            return Ok(String::new());
+        }
+        let tagged = self.tag(input)?;
+        if tagged.is_empty() {
+            return Ok(String::new());
+        }
+        let reordered = reorder(&tagged, self.ordertype);
+        self.verbalize(&reordered)
     }
 }
 
@@ -227,9 +233,6 @@ fn parse_tags(input: &str) -> Vec<TagToken> {
                 key.push(chars[i]);
                 i += 1;
             }
-            // token_parser.parse_chars(': "'): consume at most one of each,
-            // in that order. A greedy skip eats the value when it starts with
-            // a space (char { value: " " }).
             for sep in [':', ' ', '"'] {
                 if i < chars.len() && chars[i] == sep {
                     i += 1;
@@ -240,7 +243,6 @@ fn parse_tags(input: &str) -> Vec<TagToken> {
                 let ch = chars[i];
                 value.push(ch);
                 i += 1;
-                // A backslash escapes the next character (token_parser.py).
                 if ch == '\\' && i < chars.len() {
                     value.push(chars[i]);
                     i += 1;
@@ -265,59 +267,88 @@ pub fn reorder(tagged: &str, ordertype: &str) -> String {
         .join(" ")
 }
 
-/// `frontend/talker_tn/talker_pre_processor.py`, rule for rule.
+/// `frontend/talker_tn/talker_pre_processor.py` (`TalkerPreProcessor.__call__`).
 pub fn preprocess(text: &str) -> String {
-    use fancy_regex::Regex;
-    let rules: [(&str, &str); 9] = [
-        (r"\$\$.*?\$\$|\$.*?\$", ""),
-        (r"https?://[a-zA-Z0-9./?=&_:-]+|www\.[a-zA-Z0-9./?=&_:-]+", ""),
-        (r"`.*?`", ""),
-        (r"```.*?```", ""),
-        (r"!\[.*?\]\(.*?\)", ""),
-        (r"(?<=\d),(?=\d{3})", ""),
-        (r"(?<=[^a-zA-Z0-9.])[ ]+(?=[^a-zA-Z0-9.])", ""),
-        (r"(?<=[a-zA-Z])[ ]+(?=[a-zA-Z])", " "),
-        (r"\*\*\*|\*\*|###|---", ""),
-    ];
-    let mut out = text.to_string();
-    for (pat, rep) in rules {
-        let re = Regex::new(pat).expect("preprocess regex");
-        out = re.replace_all(&out, rep).into_owned();
+    let norm = crate::text::nfc(text);
+    let mut mapped = String::with_capacity(norm.len());
+    for ch in norm.chars() {
+        let u = ch as u32;
+        if (0xFF01..=0xFF5E).contains(&u) {
+            mapped.push(char::from_u32(u - 0xFEE0).unwrap());
+        } else if ch == '\u{3000}' {
+            mapped.push(' ');
+        } else if ch == '\u{2212}' {
+            mapped.push('-');
+        } else {
+            mapped.push(ch);
+        }
     }
-    out.chars()
-        .filter(|c| {
-            let u = *c as u32;
-            let emoji = (0x1F600..=0x1F64F).contains(&u);
-            let symbols = "▼●★☆■□▲△◆◇○◎√×✔✖";
-            let controls = matches!(c, '\t' | '\n' | '\r' | '\x0c');
-            !(emoji || symbols.contains(*c) || controls)
-        })
-        .collect()
+    let cleaned = crate::text::preprosess_text(&mapped);
+    let chinese_space = Regex::new(
+        r"(?<=[^A-Za-z0-9.\u00c0-\u024f]) +(?=[^A-Za-z0-9.\u00c0-\u024f])",
+    )
+    .expect("chinese_space regex");
+
+    // Match Python `str.splitlines()` (splits on \n, \r\n, \r, \v, \f, \x1c-\x1e, \x85, \u2028, \u2029).
+    let lines = py_splitlines(&cleaned);
+    let mut out_lines = Vec::with_capacity(lines.len());
+    for line in lines {
+        let kit = crate::text::normalize_text_kit(line);
+        let stripped = chinese_space.replace_all(&kit, "").into_owned();
+        out_lines.push(stripped);
+    }
+    out_lines.join("\n")
 }
 
-/// `is_chinese`: contains a CJK unified ideograph (text_segment_cut.py).
-pub fn has_cjk(text: &str) -> bool {
+fn py_splitlines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let len = ch.len_utf8();
+        if ch == '\r' {
+            lines.push(&text[start..i]);
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+            start = i;
+        } else if matches!(
+            ch,
+            '\n' | '\u{000B}' | '\u{000C}' | '\u{001C}'..='\u{001E}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        ) {
+            lines.push(&text[start..i]);
+            i += len;
+            start = i;
+        } else {
+            i += len;
+        }
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+/// `re_contains_chinese = r'[\u3400-\u9fff\U00020000-\U0003134f]'`.
+fn contains_chinese(text: &str) -> bool {
+    text.chars().any(|c| {
+        ('\u{3400}'..='\u{9FFF}').contains(&c) || ('\u{20000}'..='\u{3134F}').contains(&c)
+    })
+}
+
+fn contains_latin_word_char(text: &str) -> bool {
     text.chars()
-        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        .any(|c| c.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(&c))
 }
 
-/// `(?<=\d)-(?=\d)` -> `，` (talker_tn.py).
-fn digit_hyphen(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    for (i, c) in chars.iter().enumerate() {
-        let between_digits = *c == '-'
-            && i > 0
-            && i + 1 < chars.len()
-            && chars[i - 1].is_ascii_digit()
-            && chars[i + 1].is_ascii_digit();
-        out.push(if between_digits { '，' } else { *c });
-    }
-    out
-}
-
-/// Where the shipped FSTs live: `tn_data/` next to the crate (copied from the
-/// reference's `frontend/talker_tn`), overridable with `MING_TN_DIR`.
+/// Where the shipped FSTs live: `tn_data/` next to the crate, overridable with
+/// `MING_TN_DIR`.
 pub fn default_dir() -> std::path::PathBuf {
     std::env::var("MING_TN_DIR")
         .map(std::path::PathBuf::from)
@@ -326,55 +357,140 @@ pub fn default_dir() -> std::path::PathBuf {
         })
 }
 
-/// The whole TalkerTN chain (minus the TalkerRE rule layer, see module docs).
-pub mod number_en;
-pub mod re;
-
 pub struct TalkerTn {
     zh: TnFst,
     en: TnFst,
-    re: re::ReConfig,
-    number_en: number_en::NumberEn,
+    entities: entities::EntityNormalizer,
+    protected_text: Regex,
+    re_phone_label: Regex,
 }
 
 impl TalkerTn {
     pub fn load(dir: &std::path::Path) -> Result<Self> {
+        let zh = TnFst::load(&dir.join("zh_tn").to_string_lossy(), "tn")?;
+        let en = TnFst::load(&dir.join("en_tn").to_string_lossy(), "en_tn")?;
+        let entities = entities::EntityNormalizer::load(&dir.join("talker_re.json"))?;
+        let protected_text = Regex::new(
+            r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?<![A-Za-z0-9_.])[+-]?\.\d+|(?<!\d)\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)|(?:[A-Za-z]\.){2,}|(?i:(?<![A-Za-z])(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc)\.)|(?i:(?:[a-z0-9-]+\.)+[a-z]{2,})",
+        )
+        .context("compile protected_text regex")?;
+        let re_phone_label =
+            Regex::new(r"(?i)phone|mobile|postal|ZIP|postcode|call|contact|tel|fax")
+                .context("compile phone_label regex")?;
         Ok(Self {
-            zh: TnFst::load(&dir.join("zh_tn").to_string_lossy(), "tn")?,
-            en: TnFst::load(&dir.join("en_tn").to_string_lossy(), "en_tn")?,
-            re: re::ReConfig::load(&dir.join("talker_re.json"))?,
-            number_en: number_en::NumberEn::new()?,
+            zh,
+            en,
+            entities,
+            protected_text,
+            re_phone_label,
         })
     }
 
-    /// `ming_tts._normalize_fragment`: English text runs through
-    /// `normalize_numbers` *before* TalkerTN (which preprocesses and tags it);
-    /// Chinese text goes straight to the regex layer + zh FSTs.
-    pub fn normalize_fragment(&self, text: &str) -> Result<String> {
-        let text = if has_cjk(text) {
-            text.to_string()
-        } else {
-            self.number_en.normalize(text)
-        };
-        self.normalize(&text)
+    fn clauses<'a>(&self, text: &'a str) -> Result<Vec<&'a str>> {
+        let mut protected = vec![false; text.len()];
+        for pattern in [&self.entities.scanner, &self.protected_text] {
+            for m in pattern.find_iter(text) {
+                let m = m?;
+                for slot in &mut protected[m.start()..m.end()] {
+                    *slot = true;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let bytes = text.as_bytes();
+        for (idx, ch) in text.char_indices() {
+            if protected[idx] {
+                continue;
+            }
+            if !matches!(
+                ch,
+                '。' | '！' | '？' | '.' | '!' | '?' | ';' | '；' | ',' | '，' | ':' | '：' | '“' | '”' | '"' | '\n'
+            ) {
+                continue;
+            }
+            let end = idx + ch.len_utf8();
+            if matches!(ch, '.' | ':')
+                && idx > 0
+                && end < bytes.len()
+                && text[..idx].chars().last().is_some_and(|c| c.is_ascii_digit())
+                && text[end..].chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            out.push(&text[start..end]);
+            start = end;
+        }
+        if start < text.len() {
+            out.push(&text[start..]);
+        }
+        Ok(out)
     }
 
-    pub fn normalize(&self, text: &str) -> Result<String> {
+    /// Backwards-compatible wrapper with auto language detection.
+    #[cfg(test)]
+    pub fn normalize_fragment(&self, text: &str) -> Result<String> {
+        self.normalize(text, None)
+    }
+
+    /// `frontend/talker_tn/talker_tn.py:TalkerTN.__call__(text, language=None)`.
+    pub fn normalize(&self, text: &str, language: Option<&str>) -> Result<String> {
         let text = preprocess(text);
         if text.is_empty() {
             return Ok(text);
         }
-        let has_cjk = has_cjk(&text);
-        if has_cjk {
-            let text = re::talker_re(&self.re, &text);
-            let text = digit_hyphen(&text);
-            let tagged = self.zh.tag(&text)?;
-            let reordered = reorder(&tagged, self.zh.ordertype());
-            self.zh.verbalize(&reordered)
-        } else {
-            let tagged = self.en.tag(&text)?;
-            let reordered = reorder(&tagged, self.en.ordertype());
-            self.en.verbalize(&reordered)
+        let mut fallback = match language {
+            Some(lang) => lang == "zh",
+            None => contains_chinese(&text),
+        };
+        let mut pieces: Vec<String> = Vec::new();
+        for clause in self.clauses(&text)? {
+            let lexical = crate::text::strip_paralinguistic_tags(clause);
+            let chinese = if contains_chinese(&lexical) {
+                true
+            } else {
+                // Replace entity spans with either English phone-type label or empty string.
+                let mut ordinary = String::with_capacity(lexical.len());
+                let mut offset = 0usize;
+                for cap_res in self.entities.scanner.captures_iter(&lexical) {
+                    let caps = cap_res?;
+                    let m = caps.get(0).unwrap();
+                    ordinary.push_str(&lexical[offset..m.start()]);
+                    if caps.name("serial").is_some() {
+                        if let Ok(Some(sc)) = self.entities.serial.captures(m.as_str()) {
+                            let label = sc.get(1).unwrap().as_str();
+                            if self.re_phone_label.is_match(label).unwrap_or(false) {
+                                ordinary.push_str(label);
+                            }
+                        }
+                    }
+                    offset = m.end();
+                }
+                ordinary.push_str(&lexical[offset..]);
+                if contains_latin_word_char(&ordinary) {
+                    false
+                } else {
+                    fallback
+                }
+            };
+            if lexical.chars().any(crate::text::py_isalnum) {
+                fallback = chinese;
+            }
+            let err_slot: RefCell<Option<anyhow::Error>> = RefCell::new(None);
+            let piece = crate::text::protect_paralinguistic_tags(clause, |part| {
+                match self.entities.normalize(part, chinese, &self.zh, &self.en) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        err_slot.borrow_mut().get_or_insert(e);
+                        part.to_string()
+                    }
+                }
+            });
+            if let Some(err) = err_slot.into_inner() {
+                return Err(err);
+            }
+            pieces.push(piece);
         }
+        Ok(crate::text::normalize_text_kit(&pieces.concat()))
     }
 }

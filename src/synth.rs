@@ -280,71 +280,74 @@ impl Default for Args {
     }
 }
 
-fn prepare_text(req: &tasks::SynthRequest, a: &Args) -> Result<Vec<String>> {
-    if a.raw_text {
-        return Ok(vec![req.text.clone()]);
-    }
-    let multilingual = req
-        .text_language
-        .as_deref()
+pub(crate) fn prepare_text_str(
+    text_in: &str,
+    taskname: &str,
+    language: Option<&str>,
+    no_text_normalization: bool,
+) -> Result<String> {
+    let preserve = language
         .map(preserve_multilingual_text)
-        .unwrap_or(false);
-    let prepared_src = text::preprosess_text(&req.text);
-    let base = if multilingual {
-        prepared_src.trim().to_string()
-    } else {
-        text::add_period(&prepared_src)
-    };
-    let mut fragments = text::cut_text_by_semantic_length(&base, a.max_length);
-    if !a.no_text_normalization && !multilingual {
-        // The reference runs TalkerTN (pynini FSTs + regex glue) and then the
-        // pynini-free normalisation kit. crate::tn is a port of that chain; its
-        // FSTs are the reference's own compiled automata.
-        //
-        // ming_tts.prepare_text routes TN around inline paralinguistic tags: the
-        // FST chain rewrites "[Laughter]" into "，Laughter，", which the model
-        // then tries to pronounce. Keep the tags verbatim.
-        fragments = fragments
-            .iter()
-            .map(|f| -> Result<String> {
-                let failure: std::cell::RefCell<Option<anyhow::Error>> =
-                    std::cell::RefCell::new(None);
-                let normalized = text::protect_paralinguistic_tags(f, |segment| {
-                    match tn_normalize(segment) {
-                        Ok(value) => text::normalize_text_kit(&value),
-                        Err(err) => {
-                            failure.borrow_mut().get_or_insert(err);
-                            segment.to_string()
-                        }
-                    }
-                });
-                match failure.into_inner() {
-                    Some(err) => Err(err),
-                    None => Ok(normalized),
-                }
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|f| !f.trim().is_empty())
-            .collect();
-    } else {
-        fragments.retain(|f| !f.trim().is_empty());
+        .unwrap_or(false)
+        || taskname.trim().eq_ignore_ascii_case("DIALECT");
+
+    // Matches `frontend/text_processing.py:prepare_text`:
+    // clean markup, normalize entities on the full text, then append period.
+    let mut prepared = text::py_strip(&text::preprosess_text(text_in)).to_string();
+    if !no_text_normalization && !preserve {
+        let tn_lang = language.and_then(|l| match l.trim().to_ascii_lowercase().as_str() {
+            "zh" | "zh-cn" | "chinese" => Some("zh"),
+            "en" | "english" => Some("en"),
+            _ => None,
+        });
+        prepared = text::normalize_text_kit(&tn_normalize(&prepared, tn_lang)?);
     }
-    if fragments.is_empty() {
-        bail!("text produced no synthesizable fragments");
+    if !preserve {
+        prepared = text::add_period(&prepared);
+    }
+    Ok(prepared)
+}
+
+pub(crate) fn split_text_fragments(prepared: &str, max_length: usize) -> Result<Vec<String>> {
+    if max_length < 1 {
+        bail!("max_length must be a positive integer");
+    }
+    let fragments: Vec<String> = text::cut_text_by_semantic_length(prepared, max_length)
+        .into_iter()
+        .filter(|f| !text::py_strip(f).is_empty())
+        .collect();
+    if fragments.is_empty()
+        || !fragments
+            .iter()
+            .any(|part| part.chars().any(text::py_isalnum))
+    {
+        bail!("text produced no synthesizable fragments: {:?}", prepared);
     }
     Ok(fragments)
 }
 
+fn prepare_text(req: &tasks::SynthRequest, a: &Args) -> Result<Vec<String>> {
+    if a.raw_text {
+        return Ok(vec![req.text.clone()]);
+    }
+    let prepared = prepare_text_str(
+        &req.text,
+        &req.taskname,
+        req.text_language.as_deref(),
+        a.no_text_normalization,
+    )?;
+    split_text_fragments(&prepared, a.max_length)
+}
+
 /// Lazily loaded TalkerTN (the FSTs are ~8 MB; load once per process).
-fn tn_normalize(text_in: &str) -> Result<String> {
+fn tn_normalize(text_in: &str, language: Option<&str>) -> Result<String> {
     use std::sync::OnceLock;
     static TN: OnceLock<std::result::Result<crate::tn::TalkerTn, String>> = OnceLock::new();
     let tn = TN.get_or_init(|| {
         crate::tn::TalkerTn::load(&crate::tn::default_dir()).map_err(|e| e.to_string())
     });
     match tn {
-        Ok(tn) => tn.normalize_fragment(text_in),
+        Ok(tn) => tn.normalize(text_in, language),
         Err(e) => anyhow::bail!(
             "text normalisation needs the FST data ({e}); pass --no_text_normalization \
              or set MING_TN_DIR to a directory holding *_tagger.fst / *_verbalizer.fst"

@@ -1,19 +1,26 @@
-//! Port of `frontend/number_en.py`: English number expansion before the en FSTs.
-//!
-//! The reference leans on `inflect.engine().number_to_words`; this module
-//! reproduces its wording (comma-separated scale groups, "and" before a final
-//! group below one hundred, hyphenated tens) and `ordinal`, then runs the same
-//! nine regex passes in the same order. Goldens come from inflect 7.6.0
-//! (`tools/_en_goldens.py`), so the wording is checked value by value rather
-//! than by rule-of-thumb.
-
-
-use anyhow::{Context, Result};
-use fancy_regex::Regex;
+//! English number wording, ordinal suffixes, and unit/currency pluralisation
+//! matching `inflect 7.x` as called by `frontend/talker_tn/text_rules.py`.
 
 const ONES: [&str; 20] = [
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
     "nineteen",
 ];
 const TENS: [&str; 10] = [
@@ -35,7 +42,6 @@ const SCALES: [&str; 13] = [
     "undecillion",
 ];
 
-/// One group of up to three digits, e.g. 123 -> "one hundred and twenty-three".
 fn three_digits(mut n: u128, andword: bool) -> String {
     if n == 0 {
         return String::new();
@@ -62,10 +68,10 @@ fn three_digits(mut n: u128, andword: bool) -> String {
     out
 }
 
-/// inflect's `number_to_words` for a non-negative integer.
-pub fn number_to_words(n: u128, andword: bool) -> String {
+/// `inflect.engine().number_to_words(n, andword="")` for a non-negative integer.
+pub fn number_to_words(n: u128, andword: bool) -> Option<String> {
     if n == 0 {
-        return "zero".to_string();
+        return Some("zero".to_string());
     }
     let mut rest = n;
     let mut groups: Vec<u128> = Vec::new();
@@ -74,7 +80,7 @@ pub fn number_to_words(n: u128, andword: bool) -> String {
         rest /= 1000;
     }
     if groups.len() > SCALES.len() {
-        return n.to_string();
+        return None;
     }
     let mut parts: Vec<String> = Vec::new();
     for i in (0..groups.len()).rev() {
@@ -90,10 +96,8 @@ pub fn number_to_words(n: u128, andword: bool) -> String {
         parts.push(word);
     }
     if parts.len() <= 1 {
-        return parts.pop().unwrap_or_default();
+        return Some(parts.pop().unwrap_or_default());
     }
-    // The final group below one hundred attaches with "and" (or a bare space
-    // when andword is suppressed); every other group is comma separated.
     let tail = groups[0];
     let mut out = parts[..parts.len() - 1].join(", ");
     if tail > 0 && tail < 100 {
@@ -102,325 +106,86 @@ pub fn number_to_words(n: u128, andword: bool) -> String {
         out.push_str(", ");
     }
     out.push_str(parts.last().unwrap());
-    out
+    Some(out)
 }
 
-/// inflect's `ordinal`: transform the last word of a written number.
-pub fn ordinal(word: &str) -> String {
-    let (head, last) = match word.rfind([' ', '-']) {
-        Some(i) => (&word[..=i], &word[i + 1..]),
-        None => ("", word),
+/// `inflect.engine().number_to_words(text, andword="").replace("-", " ")` with
+/// the upstream `NumOutOfRangeError` digit-by-digit fallback.
+pub fn number_to_words_str(text: &str) -> String {
+    let digit_fallback = |s: &str| -> String {
+        s.chars()
+            .filter_map(|c| {
+                if c == '.' {
+                    Some("point")
+                } else if let Some(d) = c.to_digit(10) {
+                    Some(ONES[d as usize])
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     };
-    let tail = if last == "one" {
-        "first"
-    } else if last == "two" {
-        "second"
-    } else if last == "three" {
-        "third"
-    } else if last == "five" {
-        "fifth"
-    } else if last == "eight" {
-        "eighth"
-    } else if last == "nine" {
-        "ninth"
-    } else if last == "twelve" {
-        "twelfth"
-    } else if last == "hundred" {
-        "hundredth"
-    } else if last == "thousand" {
-        "thousandth"
-    } else if last == "million" {
-        "millionth"
-    } else if last == "billion" {
-        "billionth"
-    } else if let Some(stem) = last.strip_suffix('y') {
-        return format!("{head}{stem}ieth");
-    } else {
-        return format!("{head}{last}th");
-    };
-    format!("{head}{tail}")
-}
 
-fn parse_u128(s: &str) -> Option<u128> {
-    s.parse::<u128>().ok()
-}
-
-fn number_words(s: &str, andword: bool) -> String {
-    parse_u128(s)
-        .map(|n| number_to_words(n, andword))
-        .unwrap_or_else(|| s.to_string())
-}
-
-fn with_minus(negative: bool, word: String) -> String {
-    if negative {
-        format!("minus {word}")
-    } else {
-        word
-    }
-}
-
-/// Split a cleaned decimal string into (integer part, fractional digits).
-fn split_decimal(clean: &str) -> (&str, Option<&str>) {
-    match clean.split_once('.') {
+    let (int_part, frac_part) = match text.split_once('.') {
         Some((i, f)) => (i, Some(f)),
-        None => (clean, None),
-    }
-}
-
-/// `_inflect.number_to_words(int_part, andword="")` + " point " + digits,
-/// shared by every expander in number_en.py.
-fn decimal_words(clean: &str) -> Option<String> {
-    let (int_part, frac) = split_decimal(clean);
-    let int_word = if int_part == "0" || int_part.is_empty() {
-        "zero".to_string()
-    } else {
-        number_words(int_part, false)
+        None => (text, None),
     };
-    match frac {
-        None => Some(int_word),
-        Some(f) if f.chars().all(|c| c.is_ascii_digit()) => {
-            let mut words = vec![int_word];
-            words.push("point".to_string());
-            for c in f.chars() {
-                words.push(number_to_words(c.to_digit(10).unwrap() as u128, false));
-            }
-            Some(words.join(" "))
+
+    let mut out = if int_part.is_empty() {
+        String::new()
+    } else {
+        let Ok(n) = int_part.parse::<u128>() else {
+            return digit_fallback(text);
+        };
+        let Some(words) = number_to_words(n, false) else {
+            return digit_fallback(text);
+        };
+        words.replace('-', " ")
+    };
+
+    if let Some(frac) = frac_part {
+        if !out.is_empty() {
+            out.push(' ');
         }
-        Some(_) => None,
+        out.push_str("point");
+        for ch in frac.chars() {
+            if let Some(d) = ch.to_digit(10) {
+                out.push(' ');
+                out.push_str(ONES[d as usize]);
+            }
+        }
     }
-}
-
-fn unit_mapping(unit: &str) -> Option<&'static str> {
-    Some(match unit {
-        "ms" => "milliseconds",
-        "s" => "seconds",
-        "hz" => "hertz",
-        "khz" => "kilohertz",
-        "mhz" => "megahertz",
-        "ghz" => "gigahertz",
-        "kb" => "kilobytes",
-        "mb" => "megabytes",
-        "gb" => "gigabytes",
-        "tb" => "terabytes",
-        "kbps" => "kilobits per second",
-        "mbps" => "megabits per second",
-        "gbps" => "gigabits per second",
-        "bps" => "bits per second",
-        "cm" => "centimeters",
-        "km" => "kilometers",
-        "kg" => "kilograms",
-        "v" => "volts",
-        "a" => "amperes",
-        "w" => "watts",
-        "°c" => "degrees celsius",
-        "°f" => "degrees fahrenheit",
-        _ => return None,
-    })
-}
-
-fn fraction_words(num: u128, den: u128) -> String {
-    if num == 1 && den == 2 {
-        return " one half ".to_string();
-    }
-    if num == 1 && den == 4 {
-        return " one quarter ".to_string();
-    }
-    if den == 2 {
-        let plural = if num == 1 { " half" } else { " halves" };
-        return format!(" {}{plural} ", number_to_words(num, true));
-    }
-    if den == 4 {
-        let plural = if num == 1 { " quarter" } else { " quarters" };
-        return format!(" {}{plural} ", number_to_words(num, true));
-    }
-    format!(
-        " {} {} ",
-        number_to_words(num, true),
-        ordinal(&number_to_words(den, true))
-    )
-}
-
-struct Passes {
-    comma: Regex,
-    unit: Regex,
-    pounds: Regex,
-    dollars: Regex,
-    fraction: Regex,
-    percent: Regex,
-    ordinal: Regex,
-    version: Regex,
-    number: Regex,
-}
-
-impl Passes {
-    fn new() -> Result<Self> {
-        let mk = |p: &str| Regex::new(p).map_err(|e| anyhow::anyhow!("number_en regex {p}: {e}"));
-        Ok(Self {
-            comma: mk(r"([0-9][0-9,]+[0-9])")?,
-            unit: mk(r"(?i)\b(-?\d+(?:\.\d+)?)\s*(ms|s|Hz|kHz|MHz|GHz|kb|mb|gb|tb|KB|MB|GB|TB|bps|kbps|Mbps|Gbps|cm|km|kg|V|A|W|°C|°F)\b")?,
-            pounds: mk(r"£(-?[0-9,]*[0-9]+(?:\.[0-9]+)?)")?,
-            dollars: mk(r"\$(-?[0-9.,]*[0-9]+(?:\.[0-9]+)?)")?,
-            fraction: mk(r"([0-9]+)\/([0-9]+)")?,
-            percent: mk(r"(-?[0-9.,]*[0-9]+)%")?,
-            ordinal: mk(r"\b[0-9]+(st|nd|rd|th)\b")?,
-            version: mk(r"\b([a-zA-Z]+)([-]?)([0-9]+(?:\.[0-9]+)?)\b")?,
-            number: mk(r"\b-?[0-9]+(?:\.[0-9]+)?\b")?,
-        })
-    }
-}
-
-fn replace_all<F>(re: &Regex, text: &str, f: F) -> String
-where
-    F: Fn(&str) -> String,
-{
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0usize;
-    for m in re.find_iter(text) {
-        let Ok(m) = m else { continue };
-        out.push_str(&text[last..m.start()]);
-        out.push_str(&f(m.as_str()));
-        last = m.end();
-    }
-    out.push_str(&text[last..]);
     out
 }
 
-/// `_expand_unit`: "5.5 kg" -> " five point five kilograms ".
-fn expand_unit(num_str: &str, unit: &str) -> String {
-    let negative = num_str.starts_with('-');
-    let clean = num_str.trim_start_matches('-');
-    let clean = if clean.is_empty() { "0" } else { clean };
-    let Some(words) = decimal_words(clean) else {
-        return format!(" {num_str} {unit} ");
-    };
-    let unit_word = unit_mapping(&unit.to_lowercase()).unwrap_or({
-        // The caller lower-cases; unknown units pass through in lower case.
-        ""
-    });
-    let unit_word = if unit_word.is_empty() {
-        unit.to_lowercase()
+/// `inflect.engine().ordinal(day)` for an integer (`1 -> "1st"`, `27 -> "27th"`).
+pub fn ordinal_digits(n: u32) -> String {
+    let mod100 = n % 100;
+    let suffix = if (11..=13).contains(&mod100) {
+        "th"
     } else {
-        unit_word.to_string()
+        match n % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        }
     };
-    format!(" {} {} ", with_minus(negative, words), unit_word)
+    format!("{n}{suffix}")
 }
 
-/// `_expand_percent` / `_expand_dollars` / `_expand_pounds` share this shape.
-fn expand_money(num_str: &str, singular: &str, plural: &str) -> String {
-    let negative = num_str.starts_with('-');
-    let clean = num_str.trim_start_matches('-');
-    let clean = if clean.is_empty() { "0" } else { clean };
-    let plain = clean.replace(',', "");
-    let Some(words) = decimal_words(&plain) else {
-        return format!(" {clean} {plural} ");
-    };
-    let value = plain.parse::<f64>().unwrap_or(f64::NAN);
-    let unit = if value.abs() == 1.0 { singular } else { plural };
-    format!(" {} {} ", with_minus(negative, words), unit)
-}
-
-/// `normalize_numbers` from frontend/number_en.py, pass for pass.
-fn normalize_numbers(text: &str, p: &Passes) -> String {
-    // 1. thousands separators
-    let text = replace_all(&p.comma, text, |m| m.replace(',', ""));
-    // 2. quantities with units
-    let text = replace_all(&p.unit, &text, |m| {
-        let caps = p.unit.captures(m).ok().flatten();
-        match caps {
-            Some(c) => expand_unit(
-                c.get(1).map(|g| g.as_str()).unwrap_or(""),
-                c.get(2).map(|g| g.as_str()).unwrap_or(""),
-            ),
-            None => m.to_string(),
-        }
-    });
-    // 3. pounds, 4. dollars
-    let text = replace_all(&p.pounds, &text, |m| {
-        let num = m.trim_start_matches('£');
-        expand_money(num, "pound", "pounds")
-    });
-    let text = replace_all(&p.dollars, &text, |m| {
-        let num = m.trim_start_matches('$');
-        expand_money(num, "dollar", "dollars")
-    });
-    // 5. fractions
-    let text = replace_all(&p.fraction, &text, |m| {
-        let caps = p.fraction.captures(m).ok().flatten();
-        match caps {
-            Some(c) => {
-                let num = c.get(1).map(|g| g.as_str()).unwrap_or("0");
-                let den = c.get(2).map(|g| g.as_str()).unwrap_or("0");
-                match (parse_u128(num), parse_u128(den)) {
-                    (Some(n), Some(d)) => fraction_words(n, d),
-                    _ => m.to_string(),
-                }
-            }
-            None => m.to_string(),
-        }
-    });
-    // 6. percent
-    let text = replace_all(&p.percent, &text, |m| {
-        let num = m.trim_end_matches('%');
-        let negative = num.starts_with('-');
-        let clean = num.trim_start_matches('-');
-        let clean = if clean.is_empty() { "0" } else { clean };
-        match decimal_words(clean) {
-            Some(words) => format!(" {} percent ", with_minus(negative, words)),
-            None => format!(" {num} percent "),
-        }
-    });
-    // 7. ordinals turn into their plain number words
-    let text = replace_all(&p.ordinal, &text, |m| {
-        let digits: String = m.chars().filter(|c| c.is_ascii_digit()).collect();
-        format!(" {} ", number_words(&digits, true))
-    });
-    // 8. versions: v2.1 -> v two point one, gpt-4 -> gpt four
-    let text = replace_all(&p.version, &text, |m| {
-        let caps = p.version.captures(m).ok().flatten();
-        let Some(c) = caps else { return m.to_string() };
-        let prefix = c.get(1).map(|g| g.as_str()).unwrap_or("");
-        let num_str = c.get(3).map(|g| g.as_str()).unwrap_or("");
-        let (int_part, frac) = split_decimal(num_str);
-        let word = match frac {
-            Some(f) if f.chars().all(|ch| ch.is_ascii_digit()) => {
-                let mut words = vec![number_words(int_part, true), "point".to_string()];
-                for ch in f.chars() {
-                    words.push(number_to_words(ch.to_digit(10).unwrap() as u128, true));
-                }
-                words.join(" ")
-            }
-            Some(_) => return m.to_string(),
-            None => number_words(int_part, true),
-        };
-        format!("{prefix} {word}")
-    });
-    // 9. leftover bare numbers
-    let text = replace_all(&p.number, &text, |m| {
-        let negative = m.starts_with('-');
-        let clean = m.trim_start_matches('-');
-        let clean = if clean.is_empty() { "0" } else { clean };
-        match decimal_words(clean) {
-            Some(words) => format!(" {} ", with_minus(negative, words)),
-            None => format!(" {m} "),
-        }
-    });
-    // 10. whitespace
-    let collapsed: Vec<&str> = text.split_whitespace().collect();
-    collapsed.join(" ").trim().to_string()
-}
-
-pub struct NumberEn {
-    passes: Passes,
-}
-
-impl NumberEn {
-    pub fn new() -> Result<Self> {
-        Ok(Self {
-            passes: Passes::new().context("build number_en regexes")?,
-        })
-    }
-
-    pub fn normalize(&self, text: &str) -> String {
-        normalize_numbers(text, &self.passes)
+/// `inflect.engine().plural_noun(word)` for the fixed unit & currency tables in
+/// `EntityNormalizer`.
+pub fn plural_noun(word: &str) -> String {
+    match word {
+        "foot" => "feet".to_string(),
+        "square foot" => "square feet".to_string(),
+        "cubic foot" => "cubic feet".to_string(),
+        "inch" => "inches".to_string(),
+        "square inch" => "square inches".to_string(),
+        "cubic inch" => "cubic inches".to_string(),
+        "Argentine peso" => "Argentine pesoes".to_string(),
+        other => format!("{other}s"),
     }
 }
