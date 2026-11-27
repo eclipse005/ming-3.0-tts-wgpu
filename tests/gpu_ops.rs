@@ -498,8 +498,11 @@ fn core_operator_gpu_cpu_parity() -> Result<()> {
                     "gqa pos{pos} produced non-finite attn"
                 );
                 assert!(max_abs < 1e-5, "gqa pos{pos} attn max_abs={max_abs}");
+                // Signed sin() V-sums cancel near zero on a few channels, so a
+                // ~2e-7 (2-ULP) Metal/GPU exp/FMA difference can reach ~1.2e-4
+                // relative while max_abs stays well below 1e-5.
                 assert!(
-                    max_rel(&got_attn, &want_attn) < 1e-4,
+                    max_rel(&got_attn, &want_attn) < 5e-4,
                     "gqa pos{pos} attn {}",
                     max_rel(&got_attn, &want_attn)
                 );

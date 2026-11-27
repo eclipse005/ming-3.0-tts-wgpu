@@ -1017,7 +1017,7 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
                     .fold(0.0f32, f32::max);
                 let rel = max_rel(&got_attn, &want_attn);
                 let finite = got_attn.iter().all(|v| v.is_finite());
-                if finite && max_abs < 1e-5 && rel < 1e-4 {
+                if finite && max_abs < 1e-5 && rel < 5e-4 {
                     println!("PASS {:34} max_abs={max_abs:.3e} max_rel={rel:.3e}", tag);
                 } else {
                     eprintln!(
