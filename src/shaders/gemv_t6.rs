@@ -314,41 +314,20 @@ fn main(
     bt[4][lid.x] = a40 + a41 + a42 + a43;
     bt[5][lid.x] = a50 + a51 + a52 + a53;
     workgroupBarrier();
-    workgroupBarrier();
-    bt[0][lid.x] = bt[0][lid.x] + bt[0][wid + (lane ^ 16u)];
-    bt[1][lid.x] = bt[1][lid.x] + bt[1][wid + (lane ^ 16u)];
-    bt[2][lid.x] = bt[2][lid.x] + bt[2][wid + (lane ^ 16u)];
-    bt[3][lid.x] = bt[3][lid.x] + bt[3][wid + (lane ^ 16u)];
-    bt[4][lid.x] = bt[4][lid.x] + bt[4][wid + (lane ^ 16u)];
-    bt[5][lid.x] = bt[5][lid.x] + bt[5][wid + (lane ^ 16u)];
-    workgroupBarrier();
-    bt[0][lid.x] = bt[0][lid.x] + bt[0][wid + (lane ^ 8u)];
-    bt[1][lid.x] = bt[1][lid.x] + bt[1][wid + (lane ^ 8u)];
-    bt[2][lid.x] = bt[2][lid.x] + bt[2][wid + (lane ^ 8u)];
-    bt[3][lid.x] = bt[3][lid.x] + bt[3][wid + (lane ^ 8u)];
-    bt[4][lid.x] = bt[4][lid.x] + bt[4][wid + (lane ^ 8u)];
-    bt[5][lid.x] = bt[5][lid.x] + bt[5][wid + (lane ^ 8u)];
-    workgroupBarrier();
-    bt[0][lid.x] = bt[0][lid.x] + bt[0][wid + (lane ^ 4u)];
-    bt[1][lid.x] = bt[1][lid.x] + bt[1][wid + (lane ^ 4u)];
-    bt[2][lid.x] = bt[2][lid.x] + bt[2][wid + (lane ^ 4u)];
-    bt[3][lid.x] = bt[3][lid.x] + bt[3][wid + (lane ^ 4u)];
-    bt[4][lid.x] = bt[4][lid.x] + bt[4][wid + (lane ^ 4u)];
-    bt[5][lid.x] = bt[5][lid.x] + bt[5][wid + (lane ^ 4u)];
-    workgroupBarrier();
-    bt[0][lid.x] = bt[0][lid.x] + bt[0][wid + (lane ^ 2u)];
-    bt[1][lid.x] = bt[1][lid.x] + bt[1][wid + (lane ^ 2u)];
-    bt[2][lid.x] = bt[2][lid.x] + bt[2][wid + (lane ^ 2u)];
-    bt[3][lid.x] = bt[3][lid.x] + bt[3][wid + (lane ^ 2u)];
-    bt[4][lid.x] = bt[4][lid.x] + bt[4][wid + (lane ^ 2u)];
-    bt[5][lid.x] = bt[5][lid.x] + bt[5][wid + (lane ^ 2u)];
-    workgroupBarrier();
-    bt[0][lid.x] = bt[0][lid.x] + bt[0][wid + (lane ^ 1u)];
-    bt[1][lid.x] = bt[1][lid.x] + bt[1][wid + (lane ^ 1u)];
-    bt[2][lid.x] = bt[2][lid.x] + bt[2][wid + (lane ^ 1u)];
-    bt[3][lid.x] = bt[3][lid.x] + bt[3][wid + (lane ^ 1u)];
-    bt[4][lid.x] = bt[4][lid.x] + bt[4][wid + (lane ^ 1u)];
-    bt[5][lid.x] = bt[5][lid.x] + bt[5][wid + (lane ^ 1u)];
+    var s = 16u;
+    loop {
+        if (s == 0u) { break; }
+        if (lane < s) {
+            bt[0][lid.x] = bt[0][lid.x] + bt[0][lid.x + s];
+            bt[1][lid.x] = bt[1][lid.x] + bt[1][lid.x + s];
+            bt[2][lid.x] = bt[2][lid.x] + bt[2][lid.x + s];
+            bt[3][lid.x] = bt[3][lid.x] + bt[3][lid.x + s];
+            bt[4][lid.x] = bt[4][lid.x] + bt[4][lid.x + s];
+            bt[5][lid.x] = bt[5][lid.x] + bt[5][lid.x + s];
+        }
+        workgroupBarrier();
+        s = s / 2u;
+    }
 
     if (lane == 0u && row < p.rows) {
         y[0u * p.rows + row] = bt[0][lid.x] + b[row];

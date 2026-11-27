@@ -8,7 +8,7 @@
 // Parts of this module are exercised only by the parity tests (they read
 // goldens) or kept as public API; the release binary does not call them.
 
-use crate::gpu::Gpu;
+use crate::gpu::{BufRef, Gpu};
 use crate::istft::Istft;
 use crate::ops::{AttendParams, KvCache, Lin, Ops, QwenLayer};
 use crate::qwen_lm::{HEAD_DIM, HIDDEN, KV_CAP, KV_HEADS, Q_HEADS, ROPE_THETA};
@@ -73,26 +73,26 @@ impl VaeDecoder {
         })
     }
 
-    fn rms(&self, x: &Buffer, w: &Buffer, rows: usize) -> Buffer {
+    fn rms(&self, x: &Buffer, w: &Buffer, rows: usize) -> BufRef {
         self.ops.rms(x, w, rows, HIDDEN)
     }
 
-    fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<Buffer> {
+    fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
         // Decoder output is the waveform: the tiled GEMM is safe here and does
         // not influence the token trajectory (see Ops::linear_big).
         self.ops.linear_big(lin, x, t)
     }
 
-    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> Buffer {
+    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> BufRef {
         self.ops.silu_mul(g, u, n)
     }
 
-    fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> Buffer {
+    fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> BufRef {
         self.ops.add(a, b, n)
     }
 
     /// Causal Qwen2 stack with sliding window 64 over t tokens at positions 0..t.
-    fn stack(&self, layers: &[QwenLayer], x: Buffer, t: usize) -> Result<Buffer> {
+    fn stack(&self, layers: &[QwenLayer], x: BufRef, t: usize) -> Result<BufRef> {
         let mut h = x;
         let mut kv = self.kv.borrow_mut();
         kv.ensure(&self.gpu, KV_HEADS, HEAD_DIM, ROPE_THETA, t, KV_CAP);
@@ -140,7 +140,7 @@ impl VaeDecoder {
         let up = linear_upsample(&e, t_lat, HIDDEN, UPSAMPLE);
         let t = t_lat * UPSAMPLE;
         let ub = self.gpu.upload_f32(&up, "dec.up");
-        let h = self.stack(&self.dec, ub, t)?;
+        let h = self.stack(&self.dec, BufRef::Owned(ub), t)?;
         let z = self.rms(&h, &self.dec_norm, t);
         if std::env::var("MING_NAN_TRACE").is_ok() {
             if let Ok(v) = self.gpu.read_f32(&z, t * HIDDEN) {

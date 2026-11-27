@@ -98,10 +98,10 @@ pub fn run(a: Args) -> Result<()> {
         device: a.device.clone(),
         ..Default::default()
     };
-    // The encoder is resident from the start: a later request may carry a
-    // prompt transcript, and reloading the backend mid-session would defeat
-    // the whole point of a worker.
-    let mut engine = crate::synth::Engine::load(&template, true).context("load model")?;
+    // The encoder is loaded on the first request that actually needs it
+    // (prompt transcript or multi-fragment STYLE); ordinary TTS avoids its
+    // weights and VRAM entirely.
+    let mut engine = crate::synth::Engine::load(&template, false).context("load model")?;
 
     emit(&json!({
         "event": "ready",

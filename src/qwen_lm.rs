@@ -5,7 +5,7 @@
 //! decode inputs as the Python pipeline, every step's post-final-norm hidden
 //! and stop probability match (rel_l2 < 1e-5), and the stop step is identical.
 
-use crate::gpu::Gpu;
+use crate::gpu::{BufRef, Gpu};
 use crate::ops::{AttendParams, Lin, Ops, RopeTables};
 use crate::weights::Weights;
 use anyhow::{bail, Result};
@@ -143,7 +143,7 @@ impl LlmEngine {
         })
     }
 
-    fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<Buffer> {
+    fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
         self.ops.linear(lin, x, t)
     }
 
@@ -163,7 +163,7 @@ impl LlmEngine {
         vc: &Buffer,
         t: usize,
         q_pos_base: usize,
-    ) -> Result<Buffer> {
+    ) -> Result<BufRef> {
         Ok(self.ops.attend(
             &AttendParams::causal(t, q_pos_base, Q_HEADS / KV_HEADS, HEAD_DIM, HIDDEN, KV_CAP),
             q,
@@ -173,19 +173,19 @@ impl LlmEngine {
         ))
     }
 
-    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> Buffer {
+    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> BufRef {
         self.ops.silu_mul(g, u, n)
     }
 
-    fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> Buffer {
+    fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> BufRef {
         self.ops.add(a, b, n)
     }
 
-    fn rms(&self, x: &Buffer, w: &Buffer, tokens: usize) -> Buffer {
+    fn rms(&self, x: &Buffer, w: &Buffer, tokens: usize) -> BufRef {
         self.ops.rms(x, w, tokens, HIDDEN)
     }
 
-    fn transformer(&self, x: Buffer, t: usize, pos_base: usize) -> Result<Buffer> {
+    fn transformer(&self, x: BufRef, t: usize, pos_base: usize) -> Result<BufRef> {
         if t == 1 && std::env::var("MING_LM_FAST").map_or(true, |v| v != "0") {
             let s = &self.scratch;
             let mut h = x;
@@ -236,7 +236,7 @@ impl LlmEngine {
                     .linear_into_cached(&l.down, &s.sil, &s.o, 1, 10, 6);
                 self.ops
                     .add_into_cached(&s.h1, &s.o, &s.h0, HIDDEN, kb | 0x13);
-                h = s.h0.clone();
+                h = BufRef::Owned(s.h0.clone());
             }
             return Ok(h);
         }
@@ -331,7 +331,7 @@ impl LlmEngine {
             bail!("prefill embeds {} != t*{}", embeds.len(), HIDDEN);
         }
         let x = self.gpu.upload_f32(embeds, "prefill.x");
-        let h = self.transformer(x, t, 0)?;
+        let h = self.transformer(BufRef::Owned(x), t, 0)?;
         self.last_hidden(&h, t)
     }
 
@@ -347,7 +347,7 @@ impl LlmEngine {
         } else {
             self.gpu.upload_f32(embed, "step.x")
         };
-        let h = self.transformer(x, 1, pos)?;
+        let h = self.transformer(BufRef::Owned(x), 1, pos)?;
         self.last_hidden(&h, 1)
     }
 }

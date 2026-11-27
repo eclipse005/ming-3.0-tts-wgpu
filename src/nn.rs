@@ -7,11 +7,9 @@
 //! ~1.2 ms in every DiT forward.
 
 use crate::gpu::{Gpu, UNIFORM_SLOT};
-use crate::shaders;
-use anyhow::Result;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use wgpu::{BindGroupLayout, Buffer, ComputePipeline, ShaderModuleDescriptor};
+use wgpu::{BindGroup, BindGroupLayout, Buffer, ComputePipeline, ShaderModuleDescriptor};
 
 fn make_pipeline(gpu: &Gpu, src: &str, storage_ro: usize) -> (BindGroupLayout, ComputePipeline) {
     let module = gpu.device.create_shader_module(ShaderModuleDescriptor {
@@ -69,8 +67,11 @@ fn make_pipeline(gpu: &Gpu, src: &str, storage_ro: usize) -> (BindGroupLayout, C
             ),
             module: &module,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: gpu.pipeline_cache(),
         });
     (bgl, pipeline)
 }
@@ -127,12 +128,20 @@ fn make_bind(
     (bind, offset)
 }
 
+/// A cached bind group together with the identity of every buffer it binds.
+/// Bind groups are only reusable while all of those buffers are identical.
+struct CachedBind {
+    ro: Vec<Buffer>,
+    rw: Buffer,
+    bind: BindGroup,
+}
+
 pub(crate) struct Kernel {
     pub bgl: BindGroupLayout,
     pub pipe: ComputePipeline,
     /// Groups for callers whose buffers live for the whole model. The caller's
     /// key must identify the buffer set, not merely the operation.
-    cache: RefCell<HashMap<u64, wgpu::BindGroup>>,
+    cache: RefCell<HashMap<u64, CachedBind>>,
 }
 
 pub(crate) fn kernel(gpu: &Gpu, src: &str, storage_ro: usize) -> Kernel {
@@ -191,39 +200,37 @@ impl Kernel {
         wx: u32,
         wy: u32,
     ) {
-        let cache_on = std::env::var("MING_BIND_CACHE").as_deref() != Ok("0");
+        static CACHE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cache_on = *CACHE_ON.get_or_init(|| std::env::var("MING_BIND_CACHE").as_deref() != Ok("0"));
         if cache_on {
-            if let Some(bind) = self.cache.borrow().get(&key) {
-                let offset = gpu.alloc_uniform(uni);
-                gpu.run2d(&self.pipe, bind, offset, wx, wy);
-                return;
+            let mut cache = self.cache.borrow_mut();
+            if let Some(entry) = cache.get(&key) {
+                if entry.ro.len() == ro.len()
+                    && entry.ro.iter().zip(ro.iter()).all(|(a, b)| a == *b)
+                    && &entry.rw == rw
+                {
+                    let bind = entry.bind.clone();
+                    drop(cache);
+                    let offset = gpu.alloc_uniform(uni);
+                    gpu.run2d(&self.pipe, &bind, offset, wx, wy);
+                    return;
+                }
             }
+            let (bind, offset) = make_bind(gpu, &self.bgl, uni, ro, rw);
+            let ro_ids = ro.iter().map(|b| (*b).clone()).collect::<Vec<_>>();
+            cache.insert(
+                key,
+                CachedBind {
+                    ro: ro_ids,
+                    rw: rw.clone(),
+                    bind: bind.clone(),
+                },
+            );
+            drop(cache);
+            gpu.run2d(&self.pipe, &bind, offset, wx, wy);
+            return;
         }
         let (bind, offset) = make_bind(gpu, &self.bgl, uni, ro, rw);
         gpu.run2d(&self.pipe, &bind, offset, wx, wy);
-        self.cache.borrow_mut().insert(key, bind);
     }
-}
-
-// ---- one-shot helpers (M0 parity tests, small projections) ----
-
-/// y = rmsnorm(x) * w, one row of length n per workgroup.
-/// gemv with already-resident weight/bias buffers (no re-upload per call).
-pub fn gemv_bf16w_buf(
-    gpu: &Gpu,
-    w_buf: &Buffer,
-    b_buf: &Buffer,
-    x: &[f32],
-    rows: usize,
-    in_features: usize,
-) -> Result<Vec<f32>> {
-    let x_buf = gpu.upload_f32(x, "x");
-    let y_buf = gpu.storage((rows * 4) as u64, "y");
-    let mut u = [0u8; 16];
-    u[0..4].copy_from_slice(&(rows as u32).to_le_bytes());
-    u[4..8].copy_from_slice(&((in_features / 2) as u32).to_le_bytes());
-    let (bgl, pipe) = make_pipeline(gpu, shaders::GEMV_BF16W, 3);
-    record(gpu, &bgl, &pipe, &u, &[w_buf, &x_buf, b_buf], &y_buf,
-           rows.div_ceil(8) as u32, 1);
-    gpu.read_f32(&y_buf, rows)
 }

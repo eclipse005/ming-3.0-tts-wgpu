@@ -11,9 +11,11 @@ use crate::gpu::Gpu;
 use crate::qwen_lm::LlmEngine;
 use crate::vae::VaeEncoder;
 use crate::vae_dec::VaeDecoder;
+use crate::gpu::bulk_guard;
+use crate::ops::Lin;
 use crate::weights::{bf16_widen, Weights};
-use wgpu::Buffer;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
+use std::cell::OnceCell;
 use std::path::Path;
 
 pub const LATENT_DIM: usize = 64;
@@ -109,10 +111,11 @@ pub struct Pipeline {
     pub llm: LlmEngine,
     pub dit: DitEngine,
     pub dec: VaeDecoder,
-    pub enc: Option<VaeEncoder>,
+    /// Loaded eagerly only when requested; otherwise created on first prompt
+    /// encoding so the common TTS path does not pay its weights/VRAM cost.
+    enc: OnceCell<VaeEncoder>,
     /// 192-dim CAMPlus space -> 896-dim LLM space (spk_head).
-    spk_w: Buffer,
-    spk_b: Buffer,
+    spk: Lin,
 }
 
 /// What one decode loop produced.
@@ -131,22 +134,22 @@ impl Pipeline {
     ) -> Result<Self> {
         let w = Weights::load(&model_dir.join("model.safetensors"))?;
         let gpu = Gpu::with_pref(pref)?;
+        let _bulk = bulk_guard(&gpu);
         // One compiled kernel set and one device for every stage.
         let ops = std::rc::Rc::new(crate::ops::Ops::new(gpu.clone()));
         let llm = LlmEngine::load(gpu.clone(), ops.clone(), &w)?;
         let dit = DitEngine::load(gpu.clone(), ops.clone(), &w)?;
         let dec = VaeDecoder::load(gpu.clone(), ops.clone(), &w)?;
-        let enc = if with_encoder {
-            Some(VaeEncoder::load(gpu.clone(), ops.clone(), &w)?)
-        } else {
-            None
-        };
-        let spk_w = gpu.upload_u32(
-            &w.get("spk_head.weight")?.to_bf16_packed_u32()?,
-            "spk.w",
-        );
-        let spk_b = gpu.upload_f32(&w.get("spk_head.bias")?.to_f32()?, "spk.b");
-        Ok(Self { gpu, w, ops, llm, dit, dec, enc, spk_w, spk_b })
+        let spk = Lin::load(&gpu, &w, "spk_head", 896, 192)?;
+        let enc = OnceCell::new();
+        if with_encoder {
+            enc.set(VaeEncoder::load(gpu.clone(), ops.clone(), &w)?)
+                .map_err(|_| anyhow::anyhow!("duplicate VaeEncoder initialisation"))?;
+        }
+        drop(_bulk);
+        gpu.flush_wait();
+        gpu.save_pipeline_cache();
+        Ok(Self { gpu, w, ops, llm, dit, dec, enc, spk })
     }
 
     /// Token ids -> [T, 896] input embeddings (no speaker / latent rows).
@@ -181,7 +184,9 @@ impl Pipeline {
     /// (BailingMM.spk_head). A zero speaker embedding is applied AFTER the
     /// projection in the reference, so it is just a zero row here.
     pub fn project_speaker(&self, spk192: &[f32]) -> Result<Vec<f32>> {
-        crate::nn::gemv_bf16w_buf(&self.gpu, &self.spk_w, &self.spk_b, spk192, 896, 192)
+        let x_buf = self.gpu.upload_f32(spk192, "spk.x");
+        let y_buf = self.ops.linear(&self.spk, &x_buf, 1)?;
+        self.gpu.read_f32(&y_buf, 896)
     }
 
     /// The autoregressive decode loop. `embeds` is [t, 896].
@@ -335,7 +340,16 @@ impl Pipeline {
             padded[align - rem..].copy_from_slice(&all);
             all = padded;
         }
-        let enc = self.enc.as_ref().context("pipeline loaded without the VAE encoder")?;
+        let enc = if let Some(enc) = self.enc.get() {
+            enc
+        } else {
+            let _bulk = bulk_guard(&self.gpu);
+            let encoder = VaeEncoder::load(self.gpu.clone(), self.ops.clone(), &self.w)?;
+            drop(_bulk);
+            self.gpu.flush_wait();
+            self.enc.set(encoder).map_err(|_| anyhow::anyhow!("duplicate VaeEncoder initialisation"))?;
+            self.enc.get().expect("encoder just initialised")
+        };
         let (mean, std, n_patch) = enc.encode_params(&all)?;
         let frames = mean.len() / LATENT_DIM;
         let raw = rng.draw(LATENT_DIM * frames);

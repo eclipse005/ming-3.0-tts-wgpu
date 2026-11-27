@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "ming-tts-wgpu"
 path = "src/main.rs"
 
+[[bin]]
+name = "gpu_check"
+path = "src/bin/gpu_check.rs"
+
 [dependencies]
 # Vulkan/GL/Metal only. wgpu 30's default `dx12` backend forces
 # `windows = 0.62` while `gpu-allocator 0.28` accepts 0.53..=0.62; inside
@@ -43,6 +47,8 @@ rayon = "1.10"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-23"] }
 rustfst = "1.3.1"
 fancy-regex = "0.20.0"
+# Static WGSL validation for gpu_check and headless tests (reuses wgpu's naga).
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 
 [profile.release]
 opt-level = 3

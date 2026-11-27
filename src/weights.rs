@@ -1,17 +1,15 @@
-//! safetensors loader keeping weights as raw bf16 (packed 2/u32 for shaders).
+//! safetensors loader keeping weights as raw bf16 (zero-copy mmap views).
 //!
 //! The checkpoint stores bf16. We never convert to f16 (ASR project style):
 //! bf16 -> f32 is a lossless 16-bit shift, done inside shaders, so the math
 //! matches the Python fp32 path exactly while halving bus traffic.
-
-// Parts of this module are exercised only by the parity tests (they read
-// goldens) or kept as public API; the release binary does not call them.
 
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use safetensors::SafeTensors;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DType {
@@ -35,19 +33,32 @@ impl DType {
     }
 }
 
-pub struct TensorEntry {
-    pub shape: Vec<usize>,
-    pub dtype: DType,
-    pub data: Vec<u8>,
+#[derive(Clone, Debug)]
+struct TensorMeta {
+    shape: Vec<usize>,
+    dtype: DType,
+    offset: usize,
+    len: usize,
 }
 
-impl TensorEntry {
+/// A borrowed view into the mmap-backed checkpoint. No tensor bytes are copied
+/// out of the file; GPU uploads read this slice directly.
+#[derive(Clone, Copy)]
+pub struct TensorView<'a> {
+    pub shape: &'a [usize],
+    pub dtype: DType,
+    pub data: &'a [u8],
+}
+
+impl<'a> TensorView<'a> {
     /// bf16 -> f32 lossless widen; f32 passthrough.
     pub fn to_f32(&self) -> Result<Vec<f32>> {
         match self.dtype {
             DType::F32 => Ok(self
                 .data
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()),
             DType::Bf16 => Ok(self.bf16_iter().collect()),
@@ -86,38 +97,57 @@ impl TensorEntry {
         }
         Ok(out)
     }
+
+    /// Raw little-endian bf16 bytes, exactly as stored in the checkpoint.
+    pub fn bf16_raw_bytes(&self) -> Result<&'a [u8]> {
+        if self.dtype != DType::Bf16 {
+            bail!("raw bf16 accessor requires bf16 weights");
+        }
+        if !self.data.len().is_multiple_of(2) {
+            bail!("bf16 data length {} is not a multiple of 2", self.data.len());
+        }
+        Ok(self.data)
+    }
 }
 
 pub struct Weights {
-    map: HashMap<String, TensorEntry>,
+    #[allow(dead_code)] // keeps the mapping alive for every TensorView
+    mmap: Arc<Mmap>,
+    map: HashMap<String, TensorMeta>,
 }
 
 impl Weights {
     pub fn load(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path)
             .with_context(|| format!("open {}", path.display()))?;
-        let mmap = unsafe { Mmap::map(&file)? };
+        let mmap = Arc::new(unsafe { Mmap::map(&file)? });
         let st = SafeTensors::deserialize(&mmap).context("parse safetensors")?;
         let mut map = HashMap::new();
         for (name, view) in st.iter() {
             map.insert(
                 name.to_string(),
-                TensorEntry {
+                TensorMeta {
                     shape: view.shape().to_vec(),
                     dtype: DType::parse(view.dtype()),
-                    data: view.data().to_vec(),
+                    offset: view.data().as_ptr() as usize - mmap.as_ptr() as usize,
+                    len: view.data().len(),
                 },
             );
         }
-        Ok(Self { map })
+        Ok(Self { mmap, map })
     }
 
-    pub fn get(&self, name: &str) -> Result<&TensorEntry> {
-        self.map
+    pub fn get(&self, name: &str) -> Result<TensorView<'_>> {
+        let meta = self
+            .map
             .get(name)
-            .with_context(|| format!("missing tensor {name}"))
+            .with_context(|| format!("missing tensor {name}"))?;
+        Ok(TensorView {
+            shape: &meta.shape,
+            dtype: meta.dtype,
+            data: &self.mmap[meta.offset..meta.offset + meta.len],
+        })
     }
-
 }
 
 /// bf16 bit widen used everywhere (single source of truth for the semantics).

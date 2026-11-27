@@ -7,7 +7,7 @@
 //! plumbing lives here now and the model modules only keep their own
 //! architecture (residual stacks, samplers, front ends).
 
-use crate::gpu::Gpu;
+use crate::gpu::{BufRef, Gpu};
 use crate::nn::kernel;
 use crate::shaders;
 use crate::weights::{Weights};
@@ -71,8 +71,7 @@ impl Lin {
                 wt.shape
             );
         }
-        let packed = wt.to_bf16_packed_u32()?;
-        let wbuf = gpu.upload_u32(&packed, "lin.w");
+        let wbuf = gpu.upload_bf16_bytes(wt.bf16_raw_bytes()?, "lin.w");
         let bbuf = match w.get(&format!("{base}.bias")) {
             Ok(bt) => gpu.upload_f32(&bt.to_f32()?, "lin.b"),
             Err(_) => gpu.upload_f32(&vec![0.0; rows], "lin.b0"),
@@ -337,7 +336,8 @@ impl Ops {
             // Intel UHD). `MING_PREFILL=base` forces the window kernel.
             prefill_tiled: match std::env::var("MING_PREFILL").ok().as_deref() {
                 Some("base") => false,
-                _ => gpu.device_type == wgpu::DeviceType::DiscreteGpu,
+                Some("tile") => true,
+                _ => gpu.device_type == wgpu::DeviceType::DiscreteGpu || gpu.backend == "metal",
             },
             k_rope: kernel(&gpu, shaders::ROPE, 2),
             k_attend: kernel(&gpu, shaders::ATTEND, 3),
@@ -357,8 +357,8 @@ impl Ops {
     }
 
     /// y = rmsnorm(x) * w over `rows` rows of width `dim`.
-    pub fn rms(&self, x: &Buffer, w: &Buffer, rows: usize, dim: usize) -> Buffer {
-        let y = self.gpu.storage((rows * dim * 4) as u64, "rms.y");
+    pub fn rms(&self, x: &Buffer, w: &Buffer, rows: usize, dim: usize) -> BufRef {
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((rows * dim * 4) as u64, "rms.y"));
         self.k_rms.run(
             &self.gpu,
             &uni2(dim as u32, RMS_EPS.to_bits()),
@@ -378,8 +378,8 @@ impl Ops {
 
     /// y = W x + b for `t` rows. Batches of up to 4 use the weight-reuse
     /// kernel; the DiT only ever runs 1-3 rows, which is where it matters.
-    pub fn linear(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<Buffer> {
-        let y = self.gpu.storage((t * lin.rows * 4) as u64, "linear.y");
+    pub fn linear(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((t * lin.rows * 4) as u64, "linear.y"));
         self.linear_into(lin, x, &y, t);
         Ok(y)
     }
@@ -444,13 +444,13 @@ impl Ops {
     /// the VAE encoder deliberately stay on the window kernel (`linear_into`) --
     /// routing the tile through those shifted the stop step on long single
     /// segments (S3/S10) and would break the "same duration" acceptance bar.
-    pub fn linear_big(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<Buffer> {
+    pub fn linear_big(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
         if t > 8
             && self.prefill_tiled
             && lin.rows.is_multiple_of(64)
             && lin.in_features.is_multiple_of(32)
         {
-            let y = self.gpu.storage((t * lin.rows * 4) as u64, "linear.y");
+            let y = BufRef::Pooled(self.gpu.alloc_scratch((t * lin.rows * 4) as u64, "linear.y"));
             self.tile_chunks(lin, x, &y, t);
             return Ok(y);
         }
@@ -603,8 +603,8 @@ impl Ops {
         );
     }
 
-    pub fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> Buffer {
-        let y = self.gpu.storage((n * 4) as u64, "add.y");
+    pub fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> BufRef {
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((n * 4) as u64, "add.y"));
         self.add_into(a, b, &y, n);
         y
     }
@@ -626,8 +626,8 @@ impl Ops {
         );
     }
 
-    pub fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> Buffer {
-        let y = self.gpu.storage((n * 4) as u64, "silu.y");
+    pub fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> BufRef {
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((n * 4) as u64, "silu.y"));
         self.k_silu.run(&self.gpu, &uni1(n as u32), &[g, u], &y, n.div_ceil(256) as u32, 1);
         y
     }
@@ -651,9 +651,23 @@ impl Ops {
         );
     }
 
-    pub fn gelu(&self, x: &Buffer, n: usize) -> Buffer {
-        let y = self.gpu.storage((n * 4) as u64, "gelu.y");
+    pub fn gelu(&self, x: &Buffer, n: usize) -> BufRef {
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((n * 4) as u64, "gelu.y"));
         self.gelu_into(x, &y, n);
+        y
+    }
+
+    /// Force the overflow-free GELU variant (used by `gpu_check`).
+    pub fn gelu_stable_for_check(&self, x: &Buffer, n: usize) -> BufRef {
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((n * 4) as u64, "gelu.stable.y"));
+        self.k_gelu_stable.run(
+            &self.gpu,
+            &uni1(n as u32),
+            &[x],
+            &y,
+            n.div_ceil(256) as u32,
+            1,
+        );
         y
     }
 
@@ -663,7 +677,8 @@ impl Ops {
     }
 
     pub fn gelu_into_cached(&self, x: &Buffer, y: &Buffer, n: usize, key: u64) {
-        self.k_gelu.run_cached(
+        let k = if self.cpu_ops { &self.k_gelu_stable } else { &self.k_gelu };
+        k.run_cached(
             &self.gpu,
             key,
             &uni1(n as u32),
@@ -812,8 +827,8 @@ impl Ops {
         kc: &Buffer,
         vc: &Buffer,
         n_q_heads: usize,
-    ) -> Buffer {
-        let y = self.gpu.storage((p.t_q * p.stride * 4) as u64, "attn.y");
+    ) -> BufRef {
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((p.t_q * p.stride * 4) as u64, "attn.y"));
         self.attend_into(p, q, kc, vc, &y, n_q_heads);
         y
     }

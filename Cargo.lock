@@ -839,6 +839,7 @@ dependencies = [
  "fancy-regex",
  "hound",
  "memmap2",
+ "naga",
  "ort",
  "pollster",
  "rayon",

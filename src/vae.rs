@@ -6,7 +6,7 @@
 // Parts of this module are exercised only by the parity tests (they read
 // goldens) or kept as public API; the release binary does not call them.
 
-use crate::gpu::Gpu;
+use crate::gpu::{BufRef, Gpu};
 use crate::ops::{AttendParams, KvCache, Lin, Ops, QwenLayer};
 use crate::qwen_lm::{HEAD_DIM, HIDDEN, KV_CAP, KV_HEADS, Q_HEADS, ROPE_THETA};
 use crate::weights::Weights;
@@ -39,14 +39,7 @@ impl VaeEncoder {
     pub fn load(gpu: Gpu, ops: Rc<Ops>, w: &Weights) -> Result<Self> {
         let p = |name: &str| w.get(name);
         let lin = |base: &str, rows: usize, inf: usize| -> Result<Lin> {
-            let wt = p(&format!("{base}.weight"))?;
-            let packed = wt.to_bf16_packed_u32()?;
-            let wbuf = gpu.upload_u32(&packed, "lin.w");
-            let bbuf = match p(&format!("{base}.bias")) {
-                Ok(bt) => gpu.upload_f32(&bt.to_f32()?, "lin.b"),
-                Err(_) => gpu.upload_f32(&vec![0.0; rows], "lin.b0"),
-            };
-            Ok(Lin { w: wbuf, b: bbuf, rows, in_features: inf, id: 0 })
+            Lin::load(&gpu, w, base, rows, inf)
         };
         let qlayer = |base: &str| -> Result<QwenLayer> {
             Ok(QwenLayer {
@@ -83,24 +76,24 @@ impl VaeEncoder {
         })
     }
 
-    fn rms(&self, x: &Buffer, w: &Buffer, rows: usize) -> Buffer {
+    fn rms(&self, x: &Buffer, w: &Buffer, rows: usize) -> BufRef {
         self.ops.rms(x, w, rows, HIDDEN)
     }
 
-    fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<Buffer> {
+    fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
         self.ops.linear(lin, x, t)
     }
 
-    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> Buffer {
+    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> BufRef {
         self.ops.silu_mul(g, u, n)
     }
 
-    fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> Buffer {
+    fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> BufRef {
         self.ops.add(a, b, n)
     }
 
     /// Causal Qwen2 stack over `t` tokens at positions 0..t.
-    fn stack(&self, layers: &[QwenLayer], x: Buffer, t: usize) -> Result<Buffer> {
+    fn stack(&self, layers: &[QwenLayer], x: BufRef, t: usize) -> Result<BufRef> {
         let mut h = x;
         let mut kv = self.kv.borrow_mut();
         kv.ensure(&self.gpu, KV_HEADS, HEAD_DIM, ROPE_THETA, t, KV_CAP);
@@ -174,7 +167,7 @@ impl VaeEncoder {
             seq[(p * 5 + 4) * HIDDEN..(p * 5 + 4) * HIDDEN + HIDDEN].copy_from_slice(&cls_host);
         }
         let seq_buf = self.gpu.upload_f32(&seq, "v.seq");
-        let a_raw = self.stack(&self.agg, seq_buf, p_count * 5)?;
+        let a_raw = self.stack(&self.agg, BufRef::Owned(seq_buf), p_count * 5)?;
         let a = self.rms(&a_raw, &self.agg_norm, padded * 5);
 
         // extract cls positions (every 5th row, offset 4)

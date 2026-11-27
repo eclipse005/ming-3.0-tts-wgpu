@@ -1,7 +1,7 @@
 //! DiT flow-matching head + Aggregator projector (1024-wide, 8+8 pre-norm
 //! blocks) reusing the M1 kernel family, plus the CFM Euler sampler.
 
-use crate::gpu::Gpu;
+use crate::gpu::{BufRef, Gpu};
 use crate::ops::{AttendParams, Lin, Ops, RopeTables};
 use crate::weights::Weights;
 use anyhow::{bail, Result};
@@ -190,23 +190,23 @@ impl DitEngine {
         })
     }
 
-    fn rms(&self, x: &Buffer, w: &Buffer, rows: usize) -> Buffer {
+    fn rms(&self, x: &Buffer, w: &Buffer, rows: usize) -> BufRef {
         self.ops.rms(x, w, rows, XH)
     }
 
-    fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<Buffer> {
+    fn mrow(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
         self.ops.linear(lin, x, t)
     }
 
-    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> Buffer {
+    fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> BufRef {
         self.ops.silu_mul(g, u, n)
     }
 
-    fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> Buffer {
+    fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> BufRef {
         self.ops.add(a, b, n)
     }
 
-    fn gelu(&self, x: &Buffer, n: usize) -> Buffer {
+    fn gelu(&self, x: &Buffer, n: usize) -> BufRef {
         self.ops.gelu(x, n)
     }
 
@@ -220,7 +220,7 @@ impl DitEngine {
         seq: &Buffer,
         t: usize,
         group: usize,
-    ) -> Result<Buffer> {
+    ) -> Result<BufRef> {
         // Fast path: all production DiT/aggregator calls fit the six-row
         // scratch. Buffers and bind groups stay fixed across CFM steps.
         if t <= 6 && std::env::var("MING_SCRATCH").map_or(true, |v| v != "0") {
@@ -232,7 +232,7 @@ impl DitEngine {
             } else {
                 0x8000
             };
-            let mut h = seq.clone();
+            let mut h = BufRef::Owned(seq.clone());
             for (bi, b) in blocks.iter().enumerate() {
                 let kb = tag | ((bi as u64) << 8);
                 let h_out = &s.h[0];
@@ -287,13 +287,13 @@ impl DitEngine {
                     .linear_into_cached(&b.ff_out, &s.g, &s.o, t, S_G, S_O);
                 self.ops
                     .add_into_cached(h_tmp, &s.o, h_out, t * XH, kb | 0x13);
-                h = h_out.clone();
+                h = BufRef::Owned(h_out.clone());
             }
             return Ok(h);
         }
 
         // Fallback for hypothetical longer sequences (not used by Ming-0.5b).
-        let mut h = seq.clone();
+        let mut h = BufRef::Owned(seq.clone());
         for b in blocks {
             let a = self.rms(&h, &b.n1, t);
             let q = self.mrow(&b.q, &a, t)?;
@@ -361,7 +361,7 @@ impl DitEngine {
         t: f32,
         c: &Buffer,
         lh: &Buffer,
-    ) -> Result<Buffer> {
+    ) -> Result<BufRef> {
         let temb = self.gpu.upload_f32(&Self::timestep_embedding(t), "temb");
         let tm1 = self.mrow(&self.t_mlp1, &temb, 1)?;
         let sil = self.silu_mul(&tm1, &self.ones_1024, XH);
