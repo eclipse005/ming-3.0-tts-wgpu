@@ -335,6 +335,22 @@ fn core_operator_gpu_cpu_parity() -> Result<()> {
             max_rel(&got, &want)
         );
     }
+    {
+        // Guard against native tanh overflow (inf/inf -> NaN on Metal / WARP).
+        let large = vec![-50.0f32, -20.0, 0.0, 20.0, 50.0];
+        let lb = gpu.upload_f32(&large, "test.gelu.large");
+        let got = gpu.read_f32(&ops.gelu(&lb, large.len()), large.len())?;
+        let want: Vec<f32> = large
+            .iter()
+            .copied()
+            .map(|v| 0.5 * v * (1.0 + (v * 0.797_884_6 * (1.0 + 0.044715 * v * v)).tanh()))
+            .collect();
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "gelu_large {}",
+            max_rel(&got, &want)
+        );
+    }
     // The feed-forward out-projection uses K=4096.
     let (k, tok, rows) = (4096usize, 6usize, 1024usize);
     let (lin, wb, bias) = fc::make_lin(&gpu, rows, k, 0, "test.fused.add4096");

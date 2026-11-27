@@ -624,6 +624,9 @@ fn run_op_checks(gpu: ming_tts_wgpu::gpu::Gpu, failures: &mut usize) -> Result<(
     check("gelu_tanh_stable", &got, &want, failures);
     let large = vec![-50.0f32, -20.0, 0.0, 20.0, 50.0];
     let lb = gpu.upload_f32(&large, "check.large");
+    let got = gpu.read_f32(&ops.gelu(&lb, large.len()), large.len())?;
+    let want: Vec<f32> = large.iter().copied().map(gelu).collect();
+    check("gelu_tanh_large", &got, &want, failures);
     let got = gpu.read_f32(&ops.gelu_stable_for_check(&lb, large.len()), large.len())?;
     let want: Vec<f32> = large.iter().copied().map(stable).collect();
     check("gelu_tanh_stable_large", &got, &want, failures);

@@ -387,7 +387,10 @@ fn main(
         let v = x[i];
         let beta = 0.7978845608028654;
         let kappa = 0.044715;
-        y[i] = 0.5 * v * (1.0 + tanh(v * beta * (1.0 + v * v * kappa)));
+        // Clamp before native tanh so Metal/WARP backends whose tanh lowers to
+        // sinh/cosh never overflow to NaN for |arg| > ~44 (tanh(±15.0) == ±1.0 in f32).
+        let arg = clamp(v * beta * (1.0 + v * v * kappa), -15.0, 15.0);
+        y[i] = 0.5 * v * (1.0 + tanh(arg));
     }
 }
 "#;

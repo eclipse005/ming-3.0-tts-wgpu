@@ -248,14 +248,20 @@ pub fn rmsnorm_gemv_vec4(tok: u32, epilogue: &str, subgroup: bool) -> String {
             let val = match epilogue {
                 "none" => pre.clone(),
                 "gelu" | "gelu_stable" => {
-                    let f = if epilogue == "gelu" {
-                        "tanh"
-                    } else {
-                        "tanh_stable"
-                    };
                     let v = format!("gelu_{m}_{t}");
+                    let arg = format!(
+                        "{pre} * 0.7978845608028654 * (1.0 + {pre} * {pre} * 0.044715)"
+                    );
+                    let expr = if epilogue == "gelu" {
+                        // Clamp before native tanh so Metal/WARP backends whose
+                        // tanh lowers to sinh/cosh never produce inf/inf = NaN;
+                        // tanh(±15.0) is already bit-exact ±1.0 in f32.
+                        format!("tanh(clamp({arg}, -15.0, 15.0))")
+                    } else {
+                        format!("tanh_stable({arg})")
+                    };
                     store.push_str(&format!(
-                        "            let {v} = 0.5 * {pre} * (1.0 + {f}({pre} * 0.7978845608028654 * (1.0 + {pre} * {pre} * 0.044715)));\n"
+                        "            let {v} = 0.5 * {pre} * (1.0 + {expr});\n"
                     ));
                     v
                 }
