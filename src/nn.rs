@@ -11,7 +11,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use wgpu::{BindGroup, BindGroupLayout, Buffer, ComputePipeline, ShaderModuleDescriptor};
 
-fn make_pipeline(gpu: &Gpu, src: &str, storage_ro: usize) -> (BindGroupLayout, ComputePipeline) {
+fn make_pipeline(
+    gpu: &Gpu,
+    src: &str,
+    storage_ro: usize,
+    storage_rw: usize,
+) -> (BindGroupLayout, ComputePipeline) {
     let module = gpu.device.create_shader_module(ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -38,16 +43,18 @@ fn make_pipeline(gpu: &Gpu, src: &str, storage_ro: usize) -> (BindGroupLayout, C
             count: None,
         });
     }
-    entries.push(wgpu::BindGroupLayoutEntry {
-        binding: (storage_ro + 1) as u32,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: false },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    });
+    for i in 0..storage_rw {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: (storage_ro + i + 1) as u32,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+    }
     let bgl = gpu
         .device
         .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -77,14 +84,14 @@ fn make_pipeline(gpu: &Gpu, src: &str, storage_ro: usize) -> (BindGroupLayout, C
 }
 
 /// Record one dispatch: uniform block -> arena slot, bind, enqueue.
-    #[allow(clippy::too_many_arguments)] // orthogonal shape/cache arguments
+#[allow(clippy::too_many_arguments)] // orthogonal shape/cache arguments
 fn record(
     gpu: &Gpu,
     bgl: &BindGroupLayout,
     pipe: &ComputePipeline,
     uni: &[u8],
     ro: &[&Buffer],
-    rw: &Buffer,
+    rw: &[&Buffer],
     wx: u32,
     wy: u32,
 ) {
@@ -99,27 +106,30 @@ fn make_bind(
     bgl: &BindGroupLayout,
     uni: &[u8],
     ro: &[&Buffer],
-    rw: &Buffer,
+    rw: &[&Buffer],
 ) -> (wgpu::BindGroup, u32) {
     let offset = gpu.alloc_uniform(uni);
-    let mut entries = vec![wgpu::BindGroupEntry {
+        let mut entries = Vec::with_capacity(1 + ro.len() + rw.len());
+    entries.push(wgpu::BindGroupEntry {
         binding: 0,
         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: gpu.arena_buffer(),
             offset: 0,
             size: wgpu::BufferSize::new(UNIFORM_SLOT as u64),
         }),
-    }];
+    });
     for (i, b) in ro.iter().enumerate() {
         entries.push(wgpu::BindGroupEntry {
             binding: (i + 1) as u32,
             resource: b.as_entire_binding(),
         });
     }
-    entries.push(wgpu::BindGroupEntry {
-        binding: (ro.len() + 1) as u32,
-        resource: rw.as_entire_binding(),
-    });
+    for (i, b) in rw.iter().enumerate() {
+        entries.push(wgpu::BindGroupEntry {
+            binding: (ro.len() + i + 1) as u32,
+            resource: b.as_entire_binding(),
+        });
+    }
     let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: bgl,
@@ -132,7 +142,7 @@ fn make_bind(
 /// Bind groups are only reusable while all of those buffers are identical.
 struct CachedBind {
     ro: Vec<Buffer>,
-    rw: Buffer,
+    rw: Vec<Buffer>,
     bind: BindGroup,
 }
 
@@ -145,8 +155,12 @@ pub(crate) struct Kernel {
 }
 
 pub(crate) fn kernel(gpu: &Gpu, src: &str, storage_ro: usize) -> Kernel {
+    kernel_rw(gpu, src, storage_ro, 1)
+}
+
+pub(crate) fn kernel_rw(gpu: &Gpu, src: &str, storage_ro: usize, storage_rw: usize) -> Kernel {
     dump_wgsl(src);
-    let (bgl, pipe) = make_pipeline(gpu, src, storage_ro);
+    let (bgl, pipe) = make_pipeline(gpu, src, storage_ro, storage_rw);
     Kernel {
         bgl,
         pipe,
@@ -181,6 +195,19 @@ impl Kernel {
         wx: u32,
         wy: u32,
     ) {
+        self.run_rw(gpu, uni, ro, &[rw], wx, wy);
+    }
+
+    /// Multiple read-write storage bindings, in binding order after `ro`.
+    pub fn run_rw(
+        &self,
+        gpu: &Gpu,
+        uni: &[u8],
+        ro: &[&Buffer],
+        rw: &[&Buffer],
+        wx: u32,
+        wy: u32,
+    ) {
         record(gpu, &self.bgl, &self.pipe, uni, ro, rw, wx, wy);
     }
 
@@ -200,14 +227,31 @@ impl Kernel {
         wx: u32,
         wy: u32,
     ) {
+        self.run_cached_rw(gpu, key, uni, ro, &[rw], wx, wy);
+    }
+
+    /// Cached variant with multiple read-write storage bindings.
+    #[allow(clippy::too_many_arguments)] // orthogonal shape/cache arguments
+    pub fn run_cached_rw(
+        &self,
+        gpu: &Gpu,
+        key: u64,
+        uni: &[u8],
+        ro: &[&Buffer],
+        rw: &[&Buffer],
+        wx: u32,
+        wy: u32,
+    ) {
+
         static CACHE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let cache_on = *CACHE_ON.get_or_init(|| std::env::var("MING_BIND_CACHE").as_deref() != Ok("0"));
         if cache_on {
             let mut cache = self.cache.borrow_mut();
             if let Some(entry) = cache.get(&key) {
                 if entry.ro.len() == ro.len()
+                    && entry.rw.len() == rw.len()
                     && entry.ro.iter().zip(ro.iter()).all(|(a, b)| a == *b)
-                    && &entry.rw == rw
+                    && entry.rw.iter().zip(rw.iter()).all(|(a, b)| a == *b)
                 {
                     let bind = entry.bind.clone();
                     drop(cache);
@@ -217,12 +261,11 @@ impl Kernel {
                 }
             }
             let (bind, offset) = make_bind(gpu, &self.bgl, uni, ro, rw);
-            let ro_ids = ro.iter().map(|b| (*b).clone()).collect::<Vec<_>>();
             cache.insert(
                 key,
                 CachedBind {
-                    ro: ro_ids,
-                    rw: rw.clone(),
+                    ro: ro.iter().map(|b| (*b).clone()).collect(),
+                    rw: rw.iter().map(|b| (*b).clone()).collect(),
                     bind: bind.clone(),
                 },
             );

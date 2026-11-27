@@ -8,9 +8,9 @@
 //! architecture (residual stacks, samplers, front ends).
 
 use crate::gpu::{BufRef, Gpu};
-use crate::nn::kernel;
+use crate::nn::{kernel, kernel_rw};
 use crate::shaders;
-use crate::weights::{Weights};
+use crate::weights::Weights;
 use anyhow::{bail, Result};
 use wgpu::Buffer;
 
@@ -63,7 +63,13 @@ pub struct Lin {
 impl Lin {
     /// Load `<base>.weight` (bf16, packed) and `<base>.bias` (zeros when
     /// absent -- the audio encoder's fc1 legitimately has no bias).
-    pub fn load(gpu: &Gpu, w: &Weights, base: &str, rows: usize, in_features: usize) -> Result<Self> {
+    pub fn load(
+        gpu: &Gpu,
+        w: &Weights,
+        base: &str,
+        rows: usize,
+        in_features: usize,
+    ) -> Result<Self> {
         let wt = w.get(&format!("{base}.weight"))?;
         if wt.shape.iter().product::<usize>() != rows * in_features {
             bail!(
@@ -76,9 +82,59 @@ impl Lin {
             Ok(bt) => gpu.upload_f32(&bt.to_f32()?, "lin.b"),
             Err(_) => gpu.upload_f32(&vec![0.0; rows], "lin.b0"),
         };
+        Ok(Self {
+            w: wbuf,
+            b: bbuf,
+            rows,
+            in_features,
+            id: Self::next_id(),
+        })
+    }
+
+    /// Concatenate several same-width linears into one layer. Used by the
+    /// fused DiT/Aggregator blocks, whose Q/K/V projections are dispatched as
+    /// one batched GEMV.
+    pub fn load_concat(
+        gpu: &Gpu,
+        w: &Weights,
+        parts: &[(&str, usize)],
+        in_features: usize,
+    ) -> Result<Self> {
+        let rows: usize = parts.iter().map(|(_, n)| n).sum();
+        let mut wbytes = Vec::with_capacity(rows * in_features * 2);
+        let mut bias = Vec::with_capacity(rows);
+        for (base, part_rows) in parts {
+            let wt = w.get(&format!("{base}.weight"))?;
+            if wt.shape.iter().product::<usize>() != part_rows * in_features {
+                bail!(
+                    "{base}.weight has shape {:?}, expected [{part_rows}, {in_features}]",
+                    wt.shape
+                );
+            }
+            wbytes.extend_from_slice(wt.bf16_raw_bytes()?);
+            match w.get(&format!("{base}.bias")) {
+                Ok(bt) => {
+                    let v = bt.to_f32()?;
+                    if v.len() != *part_rows {
+                        bail!("{base}.bias has {} entries, expected {part_rows}", v.len());
+                    }
+                    bias.extend_from_slice(&v);
+                }
+                Err(_) => bias.resize(bias.len() + *part_rows, 0.0),
+            }
+        }
+        Ok(Self {
+            w: gpu.upload_bf16_bytes(&wbytes, "lin.concat.w"),
+            b: gpu.upload_f32(&bias, "lin.concat.b"),
+            rows,
+            in_features,
+            id: Self::next_id(),
+        })
+    }
+
+    fn next_id() -> u64 {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Self { w: wbuf, b: bbuf, rows, in_features, id })
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -273,12 +329,17 @@ pub struct CfmStep<'a> {
     pub off: usize,
     /// Offset of the null prediction inside `null` (or `pred` when shared).
     pub off_null: usize,
+    /// Offset of this step's noise inside the persistent `sde` buffer.
+    pub sde_off: usize,
     pub n: usize,
 }
 
 pub struct Ops {
     pub gpu: Gpu,
     k_rms: crate::nn::Kernel,
+    k_rms_two: crate::nn::Kernel,
+    k_stop_head: crate::nn::Kernel,
+    k_append: crate::nn::Kernel,
     k_linear: crate::nn::Kernel,
     k_linear_t4: crate::nn::Kernel,
     k_linear_t8: crate::nn::Kernel,
@@ -293,6 +354,24 @@ pub struct Ops {
     /// Twelve-token window variant of the vectorised kernel: same micro-kernel,
     /// twice the weight reuse. Used for t > 8 (VAE decode, long prompts).
     k_linear_t12win: crate::nn::Kernel,
+    // Fused DiT/Aggregator kernels. Only the portable or subgroup variant of
+    // each pair is compiled, according to the adapter's capabilities.
+    k_rmsnorm_gemv_t6: crate::nn::Kernel,
+    k_rmsnorm_gemv_t6_gelu: crate::nn::Kernel,
+    k_rmsnorm_gemv_t6_gelu_stable: crate::nn::Kernel,
+    k_rmsnorm_gemv_t2: crate::nn::Kernel,
+    k_rmsnorm_gemv_t2_gelu: crate::nn::Kernel,
+    k_rmsnorm_gemv_t2_gelu_stable: crate::nn::Kernel,
+    k_gemv_add_t6: crate::nn::Kernel,
+    k_gemv_add_t2: crate::nn::Kernel,
+    k_small_group_rope_attend: crate::nn::Kernel,
+    // Stage 2C single-token LLM decode kernels.
+    k_rmsnorm_gemv_t1: crate::nn::Kernel,
+    k_rope_kv_attend_gqa_t1: crate::nn::Kernel,
+    k_gemv_t1_add: crate::nn::Kernel,
+    k_silu_down_add_t1: crate::nn::Kernel,
+    k_split_qkv: crate::nn::Kernel,
+    k_silu_mul_packed: crate::nn::Kernel,
     k_prefill_tile: crate::nn::Kernel,
     /// Tile allowed for post-hoc (decoder) linears: discrete GPUs only.
     prefill_tiled: bool,
@@ -315,18 +394,135 @@ pub struct Ops {
 
 impl Ops {
     pub fn new(gpu: Gpu) -> Self {
+        // Never compile subgroup modules when the adapter/feature is
+        // unavailable (MING_NO_SUBGROUP=1 or a non-subgroup backend).
+        let use_subgroup = gpu.caps.has_subgroup && gpu.caps.subgroup_min_size >= 8;
         Self {
-            k_rms: kernel(&gpu, shaders::RMSNORM, 2),
+            k_rms: kernel_rw(
+                &gpu,
+                if use_subgroup {
+                    shaders::RMSNORM_SG
+                } else {
+                    shaders::RMSNORM
+                },
+                2,
+                1,
+            ),
+            k_rms_two: kernel_rw(
+                &gpu,
+                if use_subgroup {
+                    shaders::RMSNORM_TWO_ROWS_SG
+                } else {
+                    shaders::RMSNORM_TWO_ROWS
+                },
+                2,
+                1,
+            ),
+            k_stop_head: kernel_rw(
+                &gpu,
+                if use_subgroup {
+                    shaders::STOP_HEAD_F32_SG
+                } else {
+                    shaders::STOP_HEAD_F32
+                },
+                3,
+                1,
+            ),
+            k_append: kernel_rw(&gpu, shaders::APPEND_LATENT_HIST, 1, 2),
             k_linear: kernel(&gpu, shaders::GEMV_MROW, 3),
             k_linear_t4: kernel(&gpu, shaders::GEMV_MROW_T4, 3),
             k_linear_t8: kernel(&gpu, shaders::GEMV_MROW_T8, 3),
-            k_linear_t1: kernel(&gpu, &shaders::gemv_t1_vec4(8, 128, 2), 3),
+            k_linear_t1: kernel(&gpu, &shaders::gemv_t1_vec4_sg(8, 128, 2, use_subgroup), 3),
             k_linear_v4t6: kernel(&gpu, shaders::GEMV_V4_T6, 3),
             // 8 lanes per row, 2 rows per lane group, 2 granules unrolled.
-            k_linear_t6: kernel(&gpu, &shaders::gemv_t6_vec4(8, 128, 2, 2, false, 6), 3),
+            k_linear_t6: kernel(
+                &gpu,
+                &shaders::gemv_t6_vec4_sg(8, 128, 2, 2, false, 6, use_subgroup),
+                3,
+            ),
             // Same shape as the default, but able to slide its token window
             // across a long prompt (prefill, VAE batch).
-            k_linear_t12win: kernel(&gpu, &shaders::gemv_t6_vec4(8, 128, 2, 2, true, 12), 3),
+            k_linear_t12win: kernel(
+                &gpu,
+                &shaders::gemv_t6_vec4_sg(8, 128, 2, 2, true, 12, use_subgroup),
+                3,
+            ),
+            k_rmsnorm_gemv_t6: kernel_rw(
+                &gpu,
+                &shaders::rmsnorm_gemv_vec4(6, "none", use_subgroup),
+                4,
+                1,
+            ),
+            k_rmsnorm_gemv_t6_gelu: kernel_rw(
+                &gpu,
+                &shaders::rmsnorm_gemv_vec4(
+                    6,
+                    if gpu.device_type == wgpu::DeviceType::Cpu {
+                        "gelu_stable"
+                    } else {
+                        "gelu"
+                    },
+                    use_subgroup,
+                ),
+                4,
+                1,
+            ),
+            k_rmsnorm_gemv_t6_gelu_stable: kernel_rw(
+                &gpu,
+                &shaders::rmsnorm_gemv_vec4(6, "gelu_stable", use_subgroup),
+                4,
+                1,
+            ),
+            k_rmsnorm_gemv_t2: kernel_rw(
+                &gpu,
+                &shaders::rmsnorm_gemv_vec4(2, "none", use_subgroup),
+                4,
+                1,
+            ),
+            k_rmsnorm_gemv_t2_gelu: kernel_rw(
+                &gpu,
+                &shaders::rmsnorm_gemv_vec4(
+                    2,
+                    if gpu.device_type == wgpu::DeviceType::Cpu {
+                        "gelu_stable"
+                    } else {
+                        "gelu"
+                    },
+                    use_subgroup,
+                ),
+                4,
+                1,
+            ),
+            k_rmsnorm_gemv_t2_gelu_stable: kernel_rw(
+                &gpu,
+                &shaders::rmsnorm_gemv_vec4(2, "gelu_stable", use_subgroup),
+                4,
+                1,
+            ),
+            k_gemv_add_t6: kernel_rw(&gpu, &shaders::gemv_add_vec4(6, use_subgroup), 4, 1),
+            k_gemv_add_t2: kernel_rw(&gpu, &shaders::gemv_add_vec4(2, use_subgroup), 4, 1),
+            k_small_group_rope_attend: kernel_rw(
+                &gpu,
+                &shaders::small_group_rope_attend(use_subgroup),
+                3,
+                1,
+            ),
+            k_rmsnorm_gemv_t1: kernel_rw(&gpu, &shaders::rmsnorm_gemv_t1_vec4(use_subgroup), 4, 1),
+            k_rope_kv_attend_gqa_t1: kernel_rw(
+                &gpu,
+                &shaders::rope_kv_attend_gqa_t1(use_subgroup),
+                3,
+                3,
+            ),
+            k_gemv_t1_add: kernel_rw(&gpu, &shaders::gemv_t1_add_vec4(use_subgroup), 4, 1),
+            k_silu_down_add_t1: kernel_rw(
+                &gpu,
+                &shaders::silu_down_add_t1_vec4(use_subgroup),
+                4,
+                1,
+            ),
+            k_split_qkv: kernel_rw(&gpu, shaders::SPLIT_QKV, 1, 3),
+            k_silu_mul_packed: kernel_rw(&gpu, shaders::SILU_MUL_PACKED, 1, 1),
             k_prefill_tile: kernel(&gpu, shaders::GEMM_PREFILL_48X64, 3),
             // Large-t strategy follows the adapter class, because the two
             // kernels are bound by different things: the 48x64 tile is compute
@@ -359,15 +555,118 @@ impl Ops {
     /// y = rmsnorm(x) * w over `rows` rows of width `dim`.
     pub fn rms(&self, x: &Buffer, w: &Buffer, rows: usize, dim: usize) -> BufRef {
         let y = BufRef::Pooled(self.gpu.alloc_scratch((rows * dim * 4) as u64, "rms.y"));
+        self.rms_row_offset_into(x, w, &y, rows, dim, 0);
+        y
+    }
+
+    /// Non-cached RMSNorm with a source row offset; use for transient pooled
+    /// scratch buffers (prefill `h` is one of those).
+    #[allow(clippy::too_many_arguments)] // orthogonal shape/offset arguments
+    pub fn rms_row_offset_into(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        y: &Buffer,
+        rows: usize,
+        dim: usize,
+        row_offset: usize,
+    ) {
         self.k_rms.run(
             &self.gpu,
-            &uni2(dim as u32, RMS_EPS.to_bits()),
+            &uni4(dim as u32, RMS_EPS.to_bits(), row_offset as u32, 0),
             &[x, w],
-            &y,
+            y,
             rows as u32,
             1,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)] // orthogonal shape/offset/cache arguments
+    pub fn rms_row_offset_into_cached(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        y: &Buffer,
+        rows: usize,
+        dim: usize,
+        row_offset: usize,
+        key: u64,
+    ) {
+        self.k_rms.run_cached(
+            &self.gpu,
+            key,
+            &uni4(dim as u32, RMS_EPS.to_bits(), row_offset as u32, 0),
+            &[x, w],
+            y,
+            rows as u32,
+            1,
+        );
+    }
+
+    pub fn rms_two_rows(&self, x: &Buffer, w: &Buffer, dim: usize, r0: usize, r1: usize) -> BufRef {
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((2 * dim * 4) as u64, "rms2.y"));
+        self.rms_two_rows_into(x, w, &y, dim, r0, r1);
         y
+    }
+
+    #[allow(clippy::too_many_arguments)] // orthogonal shape/offset arguments
+    pub fn rms_two_rows_into(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        y: &Buffer,
+        dim: usize,
+        r0: usize,
+        r1: usize,
+    ) {
+        self.k_rms_two.run(
+            &self.gpu,
+            &uni4(dim as u32, RMS_EPS.to_bits(), r0 as u32, r1 as u32),
+            &[x, w],
+            y,
+            2,
+            1,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)] // orthogonal shape/offset/cache arguments
+    pub fn rms_two_rows_into_cached(
+        &self,
+        x: &Buffer,
+        w: &Buffer,
+        y: &Buffer,
+        dim: usize,
+        r0: usize,
+        r1: usize,
+        key: u64,
+    ) {
+        self.k_rms_two.run_cached(
+            &self.gpu,
+            key,
+            &uni4(dim as u32, RMS_EPS.to_bits(), r0 as u32, r1 as u32),
+            &[x, w],
+            y,
+            2,
+            1,
+        );
+    }
+
+    pub fn stop_head_into(&self, z: &Buffer, w: &Buffer, b: &Buffer, out: &Buffer, dim: usize) {
+        self.k_stop_head
+            .run(&self.gpu, &uni1(dim as u32), &[z, w, b], out, 2, 1);
+    }
+
+    pub fn stop_head_into_cached(
+        &self,
+        z: &Buffer,
+        w: &Buffer,
+        b: &Buffer,
+        out: &Buffer,
+        dim: usize,
+        key: u64,
+    ) {
+        self.k_stop_head
+            .run_cached(&self.gpu, key, &uni1(dim as u32), &[z, w, b], out, 2, 1);
     }
 
     /// Which large-t (VAE decode/encode, long prefill) kernel the adapter got:
@@ -379,7 +678,10 @@ impl Ops {
     /// y = W x + b for `t` rows. Batches of up to 4 use the weight-reuse
     /// kernel; the DiT only ever runs 1-3 rows, which is where it matters.
     pub fn linear(&self, lin: &Lin, x: &Buffer, t: usize) -> Result<BufRef> {
-        let y = BufRef::Pooled(self.gpu.alloc_scratch((t * lin.rows * 4) as u64, "linear.y"));
+        let y = BufRef::Pooled(
+            self.gpu
+                .alloc_scratch((t * lin.rows * 4) as u64, "linear.y"),
+        );
         self.linear_into(lin, x, &y, t);
         Ok(y)
     }
@@ -422,6 +724,19 @@ impl Ops {
                 return;
             }
         }
+        if t == 2 && lin.id != 0 {
+            let key = lin.id.rotate_left(24) ^ x_slot.rotate_left(12) ^ y_slot;
+            self.k_linear_t4.run_cached(
+                &self.gpu,
+                key,
+                &uni4(lin.rows as u32, (lin.in_features / 2) as u32, 2, 0),
+                &[&lin.w, x, &lin.b],
+                y,
+                lin.rows.div_ceil(8) as u32,
+                1,
+            );
+            return;
+        }
         if t == 1 && lin.in_features.is_multiple_of(8) && lin.rows.is_multiple_of(8) {
             let key = lin.id.rotate_left(24) ^ x_slot.rotate_left(12) ^ y_slot;
             self.k_linear_t1.run_cached(
@@ -450,7 +765,10 @@ impl Ops {
             && lin.rows.is_multiple_of(64)
             && lin.in_features.is_multiple_of(32)
         {
-            let y = BufRef::Pooled(self.gpu.alloc_scratch((t * lin.rows * 4) as u64, "linear.y"));
+            let y = BufRef::Pooled(
+                self.gpu
+                    .alloc_scratch((t * lin.rows * 4) as u64, "linear.y"),
+            );
             self.tile_chunks(lin, x, &y, t);
             return Ok(y);
         }
@@ -560,12 +878,7 @@ impl Ops {
         if let Some(k) = kt {
             k.run(
                 &self.gpu,
-                &uni4(
-                    lin.rows as u32,
-                    (lin.in_features / 2) as u32,
-                    t as u32,
-                    0,
-                ),
+                &uni4(lin.rows as u32, (lin.in_features / 2) as u32, t as u32, 0),
                 &[&lin.w, x, &lin.b],
                 y,
                 lin.rows.div_ceil(8) as u32,
@@ -592,15 +905,7 @@ impl Ops {
         dim: usize,
         key: u64,
     ) {
-        self.k_rms.run_cached(
-            &self.gpu,
-            key,
-            &uni2(dim as u32, RMS_EPS.to_bits()),
-            &[x, w],
-            y,
-            rows as u32,
-            1,
-        );
+        self.rms_row_offset_into_cached(x, w, y, rows, dim, 0, key);
     }
 
     pub fn add(&self, a: &Buffer, b: &Buffer, n: usize) -> BufRef {
@@ -610,8 +915,14 @@ impl Ops {
     }
 
     pub fn add_into(&self, a: &Buffer, b: &Buffer, y: &Buffer, n: usize) {
-        self.k_add
-            .run(&self.gpu, &uni1(n as u32), &[a, b], y, n.div_ceil(256) as u32, 1);
+        self.k_add.run(
+            &self.gpu,
+            &uni1(n as u32),
+            &[a, b],
+            y,
+            n.div_ceil(256) as u32,
+            1,
+        );
     }
 
     pub fn add_into_cached(&self, a: &Buffer, b: &Buffer, y: &Buffer, n: usize, key: u64) {
@@ -628,18 +939,18 @@ impl Ops {
 
     pub fn silu_mul(&self, g: &Buffer, u: &Buffer, n: usize) -> BufRef {
         let y = BufRef::Pooled(self.gpu.alloc_scratch((n * 4) as u64, "silu.y"));
-        self.k_silu.run(&self.gpu, &uni1(n as u32), &[g, u], &y, n.div_ceil(256) as u32, 1);
+        self.k_silu.run(
+            &self.gpu,
+            &uni1(n as u32),
+            &[g, u],
+            &y,
+            n.div_ceil(256) as u32,
+            1,
+        );
         y
     }
 
-    pub fn silu_mul_into_cached(
-        &self,
-        g: &Buffer,
-        u: &Buffer,
-        y: &Buffer,
-        n: usize,
-        key: u64,
-    ) {
+    pub fn silu_mul_into_cached(&self, g: &Buffer, u: &Buffer, y: &Buffer, n: usize, key: u64) {
         self.k_silu.run_cached(
             &self.gpu,
             key,
@@ -672,12 +983,27 @@ impl Ops {
     }
 
     pub fn gelu_into(&self, x: &Buffer, y: &Buffer, n: usize) {
-        let k = if self.cpu_ops { &self.k_gelu_stable } else { &self.k_gelu };
-        k.run(&self.gpu, &uni1(n as u32), &[x], y, n.div_ceil(256) as u32, 1);
+        let k = if self.cpu_ops {
+            &self.k_gelu_stable
+        } else {
+            &self.k_gelu
+        };
+        k.run(
+            &self.gpu,
+            &uni1(n as u32),
+            &[x],
+            y,
+            n.div_ceil(256) as u32,
+            1,
+        );
     }
 
     pub fn gelu_into_cached(&self, x: &Buffer, y: &Buffer, n: usize, key: u64) {
-        let k = if self.cpu_ops { &self.k_gelu_stable } else { &self.k_gelu };
+        let k = if self.cpu_ops {
+            &self.k_gelu_stable
+        } else {
+            &self.k_gelu
+        };
         k.run_cached(
             &self.gpu,
             key,
@@ -750,7 +1076,14 @@ impl Ops {
         u[4..8].copy_from_slice(&(pos_base as u32).to_le_bytes());
         u[8..12].copy_from_slice(&interleaved.to_le_bytes());
         u[12..16].copy_from_slice(&(row_base as u32).to_le_bytes());
-        self.k_rope.run(&self.gpu, &u, &[&tables.cos, &tables.sin], buf, tokens as u32, 1);
+        self.k_rope.run(
+            &self.gpu,
+            &u,
+            &[&tables.cos, &tables.sin],
+            buf,
+            tokens as u32,
+            1,
+        );
     }
 
     /// Copy `tokens` rows of an activation into a head-major KV cache.
@@ -767,7 +1100,8 @@ impl Ops {
         u[0..4].copy_from_slice(&(pos_base as u32).to_le_bytes());
         u[4..8].copy_from_slice(&(cap as u32).to_le_bytes());
         u[8..12].copy_from_slice(&(n_kv as u32).to_le_bytes());
-        self.k_kv_write.run(&self.gpu, &u, &[src], cache, tokens as u32, 1);
+        self.k_kv_write
+            .run(&self.gpu, &u, &[src], cache, tokens as u32, 1);
     }
 
     #[allow(clippy::too_many_arguments)] // orthogonal shape/cache arguments
@@ -785,15 +1119,8 @@ impl Ops {
         u[0..4].copy_from_slice(&(pos_base as u32).to_le_bytes());
         u[4..8].copy_from_slice(&(cap as u32).to_le_bytes());
         u[8..12].copy_from_slice(&(n_kv as u32).to_le_bytes());
-        self.k_kv_write.run_cached(
-            &self.gpu,
-            key,
-            &u,
-            &[src],
-            cache,
-            tokens as u32,
-            1,
-        );
+        self.k_kv_write
+            .run_cached(&self.gpu, key, &u, &[src], cache, tokens as u32, 1);
     }
 
     fn attend_uniform(p: &AttendParams) -> [u8; 48] {
@@ -828,7 +1155,10 @@ impl Ops {
         vc: &Buffer,
         n_q_heads: usize,
     ) -> BufRef {
-        let y = BufRef::Pooled(self.gpu.alloc_scratch((p.t_q * p.stride * 4) as u64, "attn.y"));
+        let y = BufRef::Pooled(
+            self.gpu
+                .alloc_scratch((p.t_q * p.stride * 4) as u64, "attn.y"),
+        );
         self.attend_into(p, q, kc, vc, &y, n_q_heads);
         y
     }
@@ -843,8 +1173,14 @@ impl Ops {
         n_q_heads: usize,
     ) {
         let u = Self::attend_uniform(p);
-        self.attend_kernel()
-            .run(&self.gpu, &u, &[q, kc, vc], y, n_q_heads as u32, p.t_q as u32);
+        self.attend_kernel().run(
+            &self.gpu,
+            &u,
+            &[q, kc, vc],
+            y,
+            n_q_heads as u32,
+            p.t_q as u32,
+        );
     }
 
     #[allow(clippy::too_many_arguments)] // orthogonal shape/cache arguments
@@ -889,6 +1225,28 @@ impl Ops {
         );
     }
 
+    #[allow(clippy::too_many_arguments)] // three row sources plus shape/cache arguments
+    pub fn pack3_into_cached(
+        &self,
+        a: &Buffer,
+        b: &Buffer,
+        c: &Buffer,
+        y: &Buffer,
+        dim: usize,
+        rows: usize,
+        key: u64,
+    ) {
+        self.k_pack3.run_cached(
+            &self.gpu,
+            key,
+            &uni1(dim as u32),
+            &[a, b, c],
+            y,
+            (rows * dim).div_ceil(256) as u32,
+            1,
+        );
+    }
+
     pub fn pack6_into(
         &self,
         y_cond: &Buffer,
@@ -898,9 +1256,24 @@ impl Ops {
         y: &Buffer,
         dim: usize,
     ) {
+        self.pack6_into_cached(y_cond, x_hist, x_now, y_null, y, dim, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)] // four row sources plus shape/cache arguments
+    pub fn pack6_into_cached(
+        &self,
+        y_cond: &Buffer,
+        x_hist: &Buffer,
+        x_now: &Buffer,
+        y_null: &Buffer,
+        y: &Buffer,
+        dim: usize,
+        key: u64,
+    ) {
         let rows = 6;
-        self.k_pack6.run(
+        self.k_pack6.run_cached(
             &self.gpu,
+            key,
             &uni1(dim as u32),
             &[y_cond, x_hist, x_now, y_null],
             y,
@@ -920,12 +1293,605 @@ impl Ops {
         u[12..16].copy_from_slice(&p.k.to_le_bytes());
         u[16..20].copy_from_slice(&(p.off as u32).to_le_bytes());
         u[20..24].copy_from_slice(&(p.off_null as u32).to_le_bytes());
+        u[24..28].copy_from_slice(&(p.sde_off as u32).to_le_bytes());
         self.k_cfm.run(
             &self.gpu,
             &u,
             &[p.pred, p.null, p.sde],
             p.y,
             p.n.div_ceil(256) as u32,
+            1,
+        );
+    }
+
+    /// Fused RMSNorm + batched GEMV for DiT/Agg blocks. `w` is a packed
+    /// `[q, k, v]` or `[ff_in]` layer; `nw` is the matching norm weight.
+    #[allow(clippy::too_many_arguments)] // shape/cache arguments are orthogonal
+    pub fn rmsnorm_gemv_into(
+        &self,
+        x: &Buffer,
+        nw: &Buffer,
+        w: &Lin,
+        y: &Buffer,
+        tok: usize,
+        in_features: usize,
+    ) {
+        self.rmsnorm_gemv_into_impl(x, nw, w, y, tok, in_features, false, false, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gemv_into_cached(
+        &self,
+        x: &Buffer,
+        nw: &Buffer,
+        w: &Lin,
+        y: &Buffer,
+        tok: usize,
+        in_features: usize,
+        key: u64,
+    ) {
+        self.rmsnorm_gemv_into_impl(x, nw, w, y, tok, in_features, false, true, Some(key));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gemv_gelu_into(
+        &self,
+        x: &Buffer,
+        nw: &Buffer,
+        w: &Lin,
+        y: &Buffer,
+        tok: usize,
+        in_features: usize,
+    ) {
+        self.rmsnorm_gemv_into_impl(x, nw, w, y, tok, in_features, true, false, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gemv_gelu_into_cached(
+        &self,
+        x: &Buffer,
+        nw: &Buffer,
+        w: &Lin,
+        y: &Buffer,
+        tok: usize,
+        in_features: usize,
+        key: u64,
+    ) {
+        self.rmsnorm_gemv_into_impl(x, nw, w, y, tok, in_features, true, true, Some(key));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_gemv_into_impl(
+        &self,
+        x: &Buffer,
+        nw: &Buffer,
+        w: &Lin,
+        y: &Buffer,
+        tok: usize,
+        in_features: usize,
+        gelu: bool,
+        cached: bool,
+        key: Option<u64>,
+    ) {
+        let k = if gelu {
+            match tok {
+                2 => &self.k_rmsnorm_gemv_t2_gelu,
+                6 => &self.k_rmsnorm_gemv_t6_gelu,
+                _ => panic!("fused rmsnorm GEMV supports t=2 or t=6, got {tok}"),
+            }
+        } else {
+            match tok {
+                2 => &self.k_rmsnorm_gemv_t2,
+                6 => &self.k_rmsnorm_gemv_t6,
+                _ => panic!("fused rmsnorm GEMV supports t=2 or t=6, got {tok}"),
+            }
+        };
+        let u = uni4(
+            w.rows as u32,
+            (in_features / 8) as u32,
+            RMS_EPS.to_bits(),
+            0,
+        );
+        let ro = [&w.w, x, nw, &w.b];
+        let wgs = w.rows.div_ceil(32) as u32;
+        if cached {
+            k.run_cached(&self.gpu, key.unwrap(), &u, &ro, y, wgs, 1);
+        } else {
+            k.run(&self.gpu, &u, &ro, y, wgs, 1);
+        }
+    }
+
+    /// Force the overflow-free fused GELU variant (used by `gpu_check`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gemv_gelu_stable_into(
+        &self,
+        x: &Buffer,
+        nw: &Buffer,
+        w: &Lin,
+        y: &Buffer,
+        tok: usize,
+        in_features: usize,
+    ) {
+        let k = match tok {
+            2 => &self.k_rmsnorm_gemv_t2_gelu_stable,
+            6 => &self.k_rmsnorm_gemv_t6_gelu_stable,
+            _ => panic!("fused rmsnorm GEMV supports t=2 or t=6, got {tok}"),
+        };
+        k.run(
+            &self.gpu,
+            &uni4(
+                w.rows as u32,
+                (in_features / 8) as u32,
+                RMS_EPS.to_bits(),
+                0,
+            ),
+            &[&w.w, x, nw, &w.b],
+            y,
+            w.rows.div_ceil(32) as u32,
+            1,
+        );
+    }
+
+    /// Fused GEMV + residual add for DiT/Agg blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_add_into(
+        &self,
+        x: &Buffer,
+        w: &Lin,
+        res: &Buffer,
+        y: &Buffer,
+        tok: usize,
+        in_features: usize,
+    ) {
+        self.gemv_add_into_impl(x, w, res, y, tok, in_features, false, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_add_into_cached(
+        &self,
+        x: &Buffer,
+        w: &Lin,
+        res: &Buffer,
+        y: &Buffer,
+        tok: usize,
+        in_features: usize,
+        key: u64,
+    ) {
+        self.gemv_add_into_impl(x, w, res, y, tok, in_features, true, Some(key));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_add_into_impl(
+        &self,
+        x: &Buffer,
+        w: &Lin,
+        res: &Buffer,
+        y: &Buffer,
+        tok: usize,
+        in_features: usize,
+        cached: bool,
+        key: Option<u64>,
+    ) {
+        let k = match tok {
+            2 => &self.k_gemv_add_t2,
+            6 => &self.k_gemv_add_t6,
+            _ => panic!("fused GEMV-add supports t=2 or t=6, got {tok}"),
+        };
+        let u = uni2(w.rows as u32, (in_features / 8) as u32);
+        let ro = [&w.w, x, &w.b, res];
+        let wgs = w.rows.div_ceil(16) as u32;
+        if cached {
+            k.run_cached(&self.gpu, key.unwrap(), &u, &ro, y, wgs, 1);
+        } else {
+            k.run(&self.gpu, &u, &ro, y, wgs, 1);
+        }
+    }
+
+    /// Fused grouped RoPE + attention, no KV cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn small_group_rope_attend_into(
+        &self,
+        qkv: &Buffer,
+        cos: &Buffer,
+        sin: &Buffer,
+        attn: &Buffer,
+        tok: usize,
+        group: usize,
+        n_heads: usize,
+    ) {
+        self.small_group_rope_attend_into_impl(qkv, cos, sin, attn, tok, group, n_heads, false, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)] // orthogonal shape/cache arguments
+    pub fn small_group_rope_attend_into_cached(
+        &self,
+        qkv: &Buffer,
+        cos: &Buffer,
+        sin: &Buffer,
+        attn: &Buffer,
+        tok: usize,
+        group: usize,
+        n_heads: usize,
+        key: u64,
+    ) {
+        self.small_group_rope_attend_into_impl(qkv, cos, sin, attn, tok, group, n_heads, true, key);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn small_group_rope_attend_into_impl(
+        &self,
+        qkv: &Buffer,
+        cos: &Buffer,
+        sin: &Buffer,
+        attn: &Buffer,
+        tok: usize,
+        group: usize,
+        n_heads: usize,
+        cached: bool,
+        key: u64,
+    ) {
+        let u = uni4(
+            group as u32,
+            n_heads as u32,
+            (64f32).sqrt().recip().to_bits(),
+            0,
+        );
+        let ro = [qkv, cos, sin];
+        if cached {
+            self.k_small_group_rope_attend.run_cached(
+                &self.gpu,
+                key,
+                &u,
+                &ro,
+                attn,
+                n_heads as u32,
+                tok as u32,
+            );
+        } else {
+            self.k_small_group_rope_attend.run(
+                &self.gpu,
+                &u,
+                &ro,
+                attn,
+                n_heads as u32,
+                tok as u32,
+            );
+        }
+    }
+
+    pub fn cfm_step_cached(&self, p: &CfmStep<'_>, key: u64) {
+        let mut u = [0u8; 32];
+        u[0..4].copy_from_slice(&(p.n as u32).to_le_bytes());
+        u[4..8].copy_from_slice(&p.dt.to_le_bytes());
+        u[8..12].copy_from_slice(&p.cfg.to_le_bytes());
+        u[12..16].copy_from_slice(&p.k.to_le_bytes());
+        u[16..20].copy_from_slice(&(p.off as u32).to_le_bytes());
+        u[20..24].copy_from_slice(&(p.off_null as u32).to_le_bytes());
+        u[24..28].copy_from_slice(&(p.sde_off as u32).to_le_bytes());
+        self.k_cfm.run_cached(
+            &self.gpu,
+            key,
+            &u,
+            &[p.pred, p.null, p.sde],
+            p.y,
+            p.n.div_ceil(256) as u32,
+            1,
+        );
+    }
+
+    /// Copy a latent patch into the ring buffer and the history buffer in one
+    /// dispatch. `lat` is read-only; ring and history are both read_write.
+    pub fn append_latent_and_hist(
+        &self,
+        lat: &Buffer,
+        ring: &Buffer,
+        hist: &Buffer,
+        step: usize,
+        dim: usize,
+    ) {
+        self.k_append.run_rw(
+            &self.gpu,
+            &uni2(step as u32, dim as u32),
+            &[lat],
+            &[ring, hist],
+            dim.div_ceil(64) as u32,
+            1,
+        );
+    }
+
+    pub fn append_latent_and_hist_cached(
+        &self,
+        lat: &Buffer,
+        ring: &Buffer,
+        hist: &Buffer,
+        step: usize,
+        dim: usize,
+        key: u64,
+    ) {
+        self.k_append.run_cached_rw(
+            &self.gpu,
+            key,
+            &uni2(step as u32, dim as u32),
+            &[lat],
+            &[ring, hist],
+            dim.div_ceil(64) as u32,
+            1,
+        );
+    }
+
+    /// Stage 2C: fused RMSNorm + single-token BF16 GEMV (qkv or gate_up).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gemv_t1_into(
+        &self,
+        x: &Buffer,
+        nw: &Buffer,
+        w: &Lin,
+        y: &Buffer,
+        in_features: usize,
+    ) {
+        self.rmsnorm_gemv_t1_impl(x, nw, w, y, in_features, false, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_gemv_t1_into_cached(
+        &self,
+        x: &Buffer,
+        nw: &Buffer,
+        w: &Lin,
+        y: &Buffer,
+        in_features: usize,
+        key: u64,
+    ) {
+        self.rmsnorm_gemv_t1_impl(x, nw, w, y, in_features, true, key);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_gemv_t1_impl(
+        &self,
+        x: &Buffer,
+        nw: &Buffer,
+        w: &Lin,
+        y: &Buffer,
+        in_features: usize,
+        cached: bool,
+        key: u64,
+    ) {
+        let u = uni4(
+            w.rows as u32,
+            (in_features / 8) as u32,
+            RMS_EPS.to_bits(),
+            0,
+        );
+        let ro = [&w.w, x, nw, &w.b];
+        let wgs = w.rows.div_ceil(32) as u32;
+        if cached {
+            self.k_rmsnorm_gemv_t1
+                .run_cached(&self.gpu, key, &u, &ro, y, wgs, 1);
+        } else {
+            self.k_rmsnorm_gemv_t1.run(&self.gpu, &u, &ro, y, wgs, 1);
+        }
+    }
+
+    fn rope_kv_uniform(
+        pos: usize,
+        heads_per_kv: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        cap: usize,
+    ) -> [u8; 32] {
+        let mut u = [0u8; 32];
+        u[0..4].copy_from_slice(&(pos as u32).to_le_bytes());
+        u[4..8].copy_from_slice(&(heads_per_kv as u32).to_le_bytes());
+        u[8..12].copy_from_slice(&(q_dim as u32).to_le_bytes());
+        u[12..16].copy_from_slice(&(kv_dim as u32).to_le_bytes());
+        u[16..20].copy_from_slice(&(cap as u32).to_le_bytes());
+        u[20..24].copy_from_slice(&(1.0f32 / (64f32).sqrt()).to_le_bytes());
+        u
+    }
+
+    /// Stage 2C: RoPE(Q,K), race-free KV write, and GQA attention in one dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_kv_attend_gqa_t1_into(
+        &self,
+        qkv: &Buffer,
+        rope: &RopeTables,
+        kc: &Buffer,
+        vc: &Buffer,
+        attn: &Buffer,
+        pos: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        cap: usize,
+    ) {
+        let q_dim = q_heads * 64;
+        let kv_dim = kv_heads * 64;
+        let u = Self::rope_kv_uniform(pos, q_heads / kv_heads, q_dim, kv_dim, cap);
+        self.k_rope_kv_attend_gqa_t1.run_rw(
+            &self.gpu,
+            &u,
+            &[qkv, &rope.cos, &rope.sin],
+            &[kc, vc, attn],
+            q_heads as u32,
+            1,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_kv_attend_gqa_t1_into_cached(
+        &self,
+        qkv: &Buffer,
+        rope: &RopeTables,
+        kc: &Buffer,
+        vc: &Buffer,
+        attn: &Buffer,
+        pos: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        cap: usize,
+        key: u64,
+    ) {
+        let q_dim = q_heads * 64;
+        let kv_dim = kv_heads * 64;
+        let u = Self::rope_kv_uniform(pos, q_heads / kv_heads, q_dim, kv_dim, cap);
+        self.k_rope_kv_attend_gqa_t1.run_cached_rw(
+            &self.gpu,
+            key,
+            &u,
+            &[qkv, &rope.cos, &rope.sin],
+            &[kc, vc, attn],
+            q_heads as u32,
+            1,
+        );
+    }
+
+    /// Stage 2C: fused single-token GEMV + residual add (o_proj).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_t1_add_into(
+        &self,
+        x: &Buffer,
+        w: &Lin,
+        res: &Buffer,
+        y: &Buffer,
+        in_features: usize,
+    ) {
+        self.gemv_t1_add_impl(x, w, res, y, in_features, false, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_t1_add_into_cached(
+        &self,
+        x: &Buffer,
+        w: &Lin,
+        res: &Buffer,
+        y: &Buffer,
+        in_features: usize,
+        key: u64,
+    ) {
+        self.gemv_t1_add_impl(x, w, res, y, in_features, true, key);
+    }
+
+    #[allow(clippy::too_many_arguments)] // orthogonal shape/cache arguments
+    fn gemv_t1_add_impl(
+        &self,
+        x: &Buffer,
+        w: &Lin,
+        res: &Buffer,
+        y: &Buffer,
+        in_features: usize,
+        cached: bool,
+        key: u64,
+    ) {
+        let u = uni2(w.rows as u32, (in_features / 8) as u32);
+        let ro = [&w.w, x, &w.b, res];
+        let wgs = w.rows.div_ceil(16) as u32;
+        if cached {
+            self.k_gemv_t1_add
+                .run_cached(&self.gpu, key, &u, &ro, y, wgs, 1);
+        } else {
+            self.k_gemv_t1_add.run(&self.gpu, &u, &ro, y, wgs, 1);
+        }
+    }
+
+    /// Stage 2C: fused SiLU(gate,up) + down projection + residual add.
+    #[allow(clippy::too_many_arguments)]
+    pub fn silu_down_add_t1_into(
+        &self,
+        gu: &Buffer,
+        w: &Lin,
+        res: &Buffer,
+        y: &Buffer,
+        in_features: usize,
+    ) {
+        self.silu_down_add_t1_impl(gu, w, res, y, in_features, false, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn silu_down_add_t1_into_cached(
+        &self,
+        gu: &Buffer,
+        w: &Lin,
+        res: &Buffer,
+        y: &Buffer,
+        in_features: usize,
+        key: u64,
+    ) {
+        self.silu_down_add_t1_impl(gu, w, res, y, in_features, true, key);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn silu_down_add_t1_impl(
+        &self,
+        gu: &Buffer,
+        w: &Lin,
+        res: &Buffer,
+        y: &Buffer,
+        in_features: usize,
+        cached: bool,
+        key: u64,
+    ) {
+        let u = uni2(w.rows as u32, (in_features / 8) as u32);
+        let ro = [&w.w, gu, &w.b, res];
+        let wgs = w.rows.div_ceil(16) as u32;
+        if cached {
+            self.k_silu_down_add_t1
+                .run_cached(&self.gpu, key, &u, &ro, y, wgs, 1);
+        } else {
+            self.k_silu_down_add_t1.run(&self.gpu, &u, &ro, y, wgs, 1);
+        }
+    }
+
+    /// Split a packed `[Q | K | V]` prefill activation into three buffers.
+    pub fn split_qkv(
+        &self,
+        qkv: &Buffer,
+        t: usize,
+        q_dim: usize,
+        kv_dim: usize,
+    ) -> (BufRef, BufRef, BufRef) {
+        let q = BufRef::Pooled(self.gpu.alloc_scratch((t * q_dim * 4) as u64, "split.q"));
+        let k = BufRef::Pooled(self.gpu.alloc_scratch((t * kv_dim * 4) as u64, "split.k"));
+        let v = BufRef::Pooled(self.gpu.alloc_scratch((t * kv_dim * 4) as u64, "split.v"));
+        self.k_split_qkv.run_rw(
+            &self.gpu,
+            &uni4(t as u32, q_dim as u32, kv_dim as u32, 0),
+            &[qkv],
+            &[&q, &k, &v],
+            (t * (q_dim + 2 * kv_dim)).div_ceil(256) as u32,
+            1,
+        );
+        (q, k, v)
+    }
+
+    /// SiLU(gate * up) for a packed `[gate | up]` prefill activation.
+    pub fn silu_mul_packed(&self, gu: &Buffer, t: usize, ff: usize) -> BufRef {
+        let y = BufRef::Pooled(self.gpu.alloc_scratch((t * ff * 4) as u64, "silu.packed.y"));
+        self.k_silu_mul_packed.run(
+            &self.gpu,
+            &uni2(t as u32, ff as u32),
+            &[gu],
+            &y,
+            (t * ff).div_ceil(256) as u32,
+            1,
+        );
+        y
+    }
+
+    /// Cached single/batched SiLU(gate * up) over packed `[gate | up]` into `y`.
+    pub fn silu_mul_packed_into_cached(
+        &self,
+        gu: &Buffer,
+        y: &Buffer,
+        t: usize,
+        ff: usize,
+        key: u64,
+    ) {
+        self.k_silu_mul_packed.run_cached(
+            &self.gpu,
+            key,
+            &uni2(t as u32, ff as u32),
+            &[gu],
+            y,
+            (t * ff).div_ceil(256) as u32,
             1,
         );
     }

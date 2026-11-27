@@ -7,6 +7,9 @@ use ming_tts_wgpu::gpu::{DevicePref, Gpu};
 use ming_tts_wgpu::ops::{self, Lin};
 use std::sync::Mutex;
 
+mod fused_common;
+use fused_common as fc;
+
 static GPU_LOCK: Mutex<()> = Mutex::new(());
 
 fn try_gpu() -> Option<Gpu> {
@@ -45,7 +48,9 @@ fn core_operator_gpu_cpu_parity() -> Result<()> {
 
     let n = 1024;
     let x = (0..n).map(|i| ((i % 23) as f32) * 0.01).collect::<Vec<_>>();
-    let w = (0..n).map(|i| 1.0 + ((i % 7) as f32) * 0.1).collect::<Vec<_>>();
+    let w = (0..n)
+        .map(|i| 1.0 + ((i % 7) as f32) * 0.1)
+        .collect::<Vec<_>>();
     let xb = gpu.upload_f32(&x, "test.x");
     let wb = gpu.upload_f32(&w, "test.w");
     let y = gpu.read_f32(&ops.rms(&xb, &wb, 4, 256), n)?;
@@ -63,6 +68,439 @@ fn core_operator_gpu_cpu_parity() -> Result<()> {
         .collect();
     assert!(max_rel(&y, &want) < 1e-4, "rmsnorm {}", max_rel(&y, &want));
 
+    // Non-zero source row, 896 wide, with a 7.44e4 outlier channel.
+    let dim = 896usize;
+    let x = (0..4 * dim)
+        .map(|i| ((i % 31) as f32) * 0.01)
+        .collect::<Vec<_>>();
+    let mut w = (0..dim)
+        .map(|i| 1.0 + (i % 7) as f32 * 0.1)
+        .collect::<Vec<_>>();
+    w[3] = 7.44e4;
+    let xb = gpu.upload_f32(&x, "test.ro.x");
+    let wb = gpu.upload_f32(&w, "test.ro.w");
+    let yb = gpu.storage((dim * 4) as u64, "test.ro.y");
+    ops.rms_row_offset_into(&xb, &wb, &yb, 1, dim, 2);
+    let got = gpu.read_f32(&yb, dim)?;
+    let ss = x[2 * dim..3 * dim].iter().map(|v| v * v).sum::<f32>() / dim as f32;
+    let scale = 1.0 / (ss + 1e-6).sqrt();
+    let want = (0..dim)
+        .map(|i| x[2 * dim + i] * scale * w[i])
+        .collect::<Vec<_>>();
+    assert!(
+        max_rel(&got, &want) < 1e-4,
+        "rmsnorm_row_offset {}",
+        max_rel(&got, &want)
+    );
+
+    // Two named source rows into rows 0 and 1 of the output.
+    let dim = 1024usize;
+    let x = (0..8 * dim)
+        .map(|i| (i as f32 * 0.017).sin())
+        .collect::<Vec<_>>();
+    let w = (0..dim)
+        .map(|i| 1.0 + (i % 13) as f32 * 0.07)
+        .collect::<Vec<_>>();
+    let xb = gpu.upload_f32(&x, "test.r2.x");
+    let wb = gpu.upload_f32(&w, "test.r2.w");
+    let got = gpu.read_f32(&ops.rms_two_rows(&xb, &wb, dim, 2, 5), 2 * dim)?;
+    let mut want = Vec::with_capacity(2 * dim);
+    for r in [2usize, 5usize] {
+        let ss = x[r * dim..(r + 1) * dim].iter().map(|v| v * v).sum::<f32>() / dim as f32;
+        let scale = 1.0 / (ss + 1e-6).sqrt();
+        want.extend((0..dim).map(|i| x[r * dim + i] * scale * w[i]));
+    }
+    assert!(
+        max_rel(&got, &want) < 1e-4,
+        "rmsnorm_two_rows {}",
+        max_rel(&got, &want)
+    );
+
+    // Exact two-row stop head dot product + bias.
+    let dim = 896usize;
+    let z = (0..dim)
+        .map(|i| (i as f32 * 0.013).sin())
+        .collect::<Vec<_>>();
+    let w = (0..2 * dim)
+        .map(|i| 0.01 + (i % 11) as f32 * 0.002)
+        .collect::<Vec<_>>();
+    let b = [0.5f32, -0.25f32];
+    let zb = gpu.upload_f32(&z, "test.stop.z");
+    let wb = gpu.upload_f32(&w, "test.stop.w");
+    let bb = gpu.upload_f32(&b, "test.stop.b");
+    let ob = gpu.storage(8, "test.stop.out");
+    ops.stop_head_into(&zb, &wb, &bb, &ob, dim);
+    let got = gpu.read_f32(&ob, 2)?;
+    let want = (0..2)
+        .map(|r| b[r] + (0..dim).map(|i| z[i] * w[r * dim + i]).sum::<f32>())
+        .collect::<Vec<_>>();
+    assert!(
+        max_rel(&got, &want) < 1e-4,
+        "stop_head_f32 {}",
+        max_rel(&got, &want)
+    );
+
+    // CFM step with a non-zero offset into the persistent noise table.
+    let n = 64usize;
+    let sde_off = 128usize;
+    let pred = (0..n).map(|i| 1.0 + i as f32 * 0.01).collect::<Vec<_>>();
+    let null = (0..n).map(|i| 0.5 - i as f32 * 0.003).collect::<Vec<_>>();
+    let sde = (0..sde_off + n)
+        .map(|i| i as f32 * 0.001)
+        .collect::<Vec<_>>();
+    let pb = gpu.upload_f32(&pred, "test.pred2");
+    let nb = gpu.upload_f32(&null, "test.null2");
+    let sb = gpu.upload_f32(&sde, "test.sde2");
+    let yb = gpu.storage((n * 4) as u64, "test.y2");
+    gpu.write_f32(&yb, &vec![0.0f32; n]);
+    ops.cfm_step(&ops::CfmStep {
+        pred: &pb,
+        null: &nb,
+        sde: &sb,
+        y: &yb,
+        cfg: 1.5,
+        dt: 0.25,
+        k: 0.5,
+        off: 0,
+        off_null: 0,
+        sde_off,
+        n,
+    });
+    let got = gpu.read_f32(&yb, n)?;
+    let want = (0..n)
+        .map(|i| (pred[i] + (pred[i] - null[i]) * 1.5) * 0.25 + 0.5 * sde[sde_off + i])
+        .collect::<Vec<_>>();
+    assert!(
+        max_rel(&got, &want) < 1e-4,
+        "cfm_step_sde_off {}",
+        max_rel(&got, &want)
+    );
+
+    // One dispatch appends the latent to a ring slot and to the history.
+    let (step, dim) = (5usize, 64usize);
+    let lat = (0..dim).map(|i| i as f32 * 0.125).collect::<Vec<_>>();
+    let lb = gpu.upload_f32(&lat, "test.append.lat");
+    let ring = gpu.storage((16 * dim * 4) as u64, "test.append.ring");
+    let hist = gpu.storage((dim * 4) as u64, "test.append.hist");
+    ops.append_latent_and_hist(&lb, &ring, &hist, step, dim);
+    let ring_got = gpu.read_f32(&ring, 16 * dim)?;
+    let hist_got = gpu.read_f32(&hist, dim)?;
+    let mut want = vec![0.0f32; 16 * dim];
+    want[step * dim..(step + 1) * dim].copy_from_slice(&lat);
+    assert!(
+        max_rel(&ring_got, &want) < 1e-4,
+        "append_ring {}",
+        max_rel(&ring_got, &want)
+    );
+    assert!(
+        max_rel(&hist_got, &lat) < 1e-4,
+        "append_hist {}",
+        max_rel(&hist_got, &lat)
+    );
+
+    // Stage 2B fused kernels, checked on both adapters and subgroup settings.
+    for &(tok, k, rows) in &[
+        (6usize, 1024usize, 3072usize),
+        (2usize, 1024usize, 3072usize),
+    ] {
+        let (lin, wb, bias) = fc::make_lin(&gpu, rows, k, 0, "test.fused.rms");
+        let x = fc::test_tokens(k, tok);
+        let nw = fc::test_norm(k);
+        let xb = gpu.upload_f32(&x, "test.fused.x");
+        let nwb = gpu.upload_f32(&nw, "test.fused.nw");
+        let yb = gpu.storage((tok * rows * 4) as u64, "test.fused.y");
+        ops.rmsnorm_gemv_into(&xb, &nwb, &lin, &yb, tok, k);
+        let got = gpu.read_f32(&yb, tok * rows)?;
+        let want = fc::rmsnorm_gemv_cpu(&x, &wb, &nw, &bias, rows, k, tok, false, false);
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "rmsnorm_gemv_t{tok} {}",
+            max_rel(&got, &want)
+        );
+
+        ops.rmsnorm_gemv_gelu_into(&xb, &nwb, &lin, &yb, tok, k);
+        let got = gpu.read_f32(&yb, tok * rows)?;
+        let want = fc::rmsnorm_gemv_cpu(&x, &wb, &nw, &bias, rows, k, tok, true, false);
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "rmsnorm_gemv_t{tok}_gelu {}",
+            max_rel(&got, &want)
+        );
+
+        ops.rmsnorm_gemv_gelu_stable_into(&xb, &nwb, &lin, &yb, tok, k);
+        let got = gpu.read_f32(&yb, tok * rows)?;
+        let want = fc::rmsnorm_gemv_cpu(&x, &wb, &nw, &bias, rows, k, tok, true, true);
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "rmsnorm_gemv_t{tok}_stable {}",
+            max_rel(&got, &want)
+        );
+
+        let (lin2, wb2, bias2) = fc::make_lin(&gpu, rows, k, 0, "test.fused.add");
+        let res = fc::test_tokens(rows, tok);
+        let rb = gpu.upload_f32(&res, "test.fused.res");
+        ops.gemv_add_into(&xb, &lin2, &rb, &yb, tok, k);
+        let got = gpu.read_f32(&yb, tok * rows)?;
+        let want = fc::gemv_add_cpu(&x, &wb2, &bias2, &res, rows, k, tok);
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "gemv_add_t{tok}_K{k} {}",
+            max_rel(&got, &want)
+        );
+    }
+    // The feed-forward out-projection uses K=4096.
+    let (k, tok, rows) = (4096usize, 6usize, 1024usize);
+    let (lin, wb, bias) = fc::make_lin(&gpu, rows, k, 0, "test.fused.add4096");
+    let x = fc::test_tokens(k, tok);
+    let xb = gpu.upload_f32(&x, "test.fused.x4096");
+    let res = fc::test_tokens(rows, tok);
+    let rb = gpu.upload_f32(&res, "test.fused.res4096");
+    let yb = gpu.storage((tok * rows * 4) as u64, "test.fused.y4096");
+    ops.gemv_add_into(&xb, &lin, &rb, &yb, tok, k);
+    let got = gpu.read_f32(&yb, tok * rows)?;
+    let want = fc::gemv_add_cpu(&x, &wb, &bias, &res, rows, k, tok);
+    assert!(
+        max_rel(&got, &want) < 1e-4,
+        "gemv_add_t6_K4096 {}",
+        max_rel(&got, &want)
+    );
+    let tok = 2usize;
+    let x = fc::test_tokens(k, tok);
+    let xb = gpu.upload_f32(&x, "test.fused.x4096t2");
+    let res = fc::test_tokens(rows, tok);
+    let rb = gpu.upload_f32(&res, "test.fused.res4096t2");
+    ops.gemv_add_into(&xb, &lin, &rb, &yb, tok, k);
+    let got = gpu.read_f32(&yb, tok * rows)?;
+    let want = fc::gemv_add_cpu(&x, &wb, &bias, &res, rows, k, tok);
+    assert!(
+        max_rel(&got, &want) < 1e-4,
+        "gemv_add_t2_K4096 {}",
+        max_rel(&got, &want)
+    );
+
+    // Stage 2C fused LLM decode kernels. Each is checked against the same
+    // f32 CPU reference used by gpu_check.
+    {
+        let (k, rows) = (896usize, 1152usize);
+        let (lin, wb, bias) = fc::make_lin(&gpu, rows, k, 0, "test.llm.rmsnorm");
+        let x = fc::test_tokens(k, 1);
+        let nw = fc::test_norm(k);
+        let xb = gpu.upload_f32(&x, "test.llm.rmsnorm.x");
+        let nwb = gpu.upload_f32(&nw, "test.llm.rmsnorm.nw");
+        let yb = gpu.storage((rows * 4) as u64, "test.llm.rmsnorm.y");
+        ops.rmsnorm_gemv_t1_into(&xb, &nwb, &lin, &yb, k);
+        let got = gpu.read_f32(&yb, rows)?;
+        let want = fc::rmsnorm_gemv_t1_cpu(&x, &wb, &nw, &bias, rows, k);
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "rmsnorm_gemv_t1 {}",
+            max_rel(&got, &want)
+        );
+    }
+    {
+        // Ming layer-3 stress test: one activation channel at 7.44e4.
+        let (k, rows) = (896usize, 1152usize);
+        let (lin, wb, bias) = fc::make_lin(&gpu, rows, k, 0, "test.llm.outlier");
+        let mut x = fc::test_tokens(k, 1);
+        x[37] = 7.44e4;
+        let nw = fc::test_norm(k);
+        let xb = gpu.upload_f32(&x, "test.llm.outlier.x");
+        let nwb = gpu.upload_f32(&nw, "test.llm.outlier.nw");
+        let yb = gpu.storage((rows * 4) as u64, "test.llm.outlier.y");
+        ops.rmsnorm_gemv_t1_into(&xb, &nwb, &lin, &yb, k);
+        let got = gpu.read_f32(&yb, rows)?;
+        let want = fc::rmsnorm_gemv_t1_cpu(&x, &wb, &nw, &bias, rows, k);
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "rmsnorm_gemv_t1_outlier_74400 produced non-finite output"
+        );
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "rmsnorm_gemv_t1_outlier_74400 {}",
+            max_rel(&got, &want)
+        );
+    }
+    {
+        let (k, rows) = (896usize, 896usize);
+        let (lin, wb, bias) = fc::make_lin(&gpu, rows, k, 0, "test.llm.gemvadd");
+        let x = fc::test_tokens(k, 1);
+        let res = fc::test_tokens(rows, 1);
+        let xb = gpu.upload_f32(&x, "test.llm.gemvadd.x");
+        let rb = gpu.upload_f32(&res, "test.llm.gemvadd.res");
+        let yb = gpu.storage((rows * 4) as u64, "test.llm.gemvadd.y");
+        ops.gemv_t1_add_into(&xb, &lin, &rb, &yb, k);
+        let got = gpu.read_f32(&yb, rows)?;
+        let want = fc::gemv_add_cpu(&x, &wb, &bias, &res, rows, k, 1);
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "gemv_t1_add {}",
+            max_rel(&got, &want)
+        );
+    }
+    {
+        let (ff, rows) = (4864usize, 896usize);
+        let (lin, wb, bias) = fc::make_lin(&gpu, rows, ff, 0, "test.llm.siludown");
+        let mut gu = fc::test_tokens(2 * ff, 1);
+        for i in 0..ff {
+            gu[ff + i] = ((i as f32) * 0.013).cos() * 0.7;
+        }
+        let res = fc::test_tokens(rows, 1);
+        let gub = gpu.upload_f32(&gu, "test.llm.siludown.gu");
+        let rb = gpu.upload_f32(&res, "test.llm.siludown.res");
+        let yb = gpu.storage((rows * 4) as u64, "test.llm.siludown.y");
+        ops.silu_down_add_t1_into(&gub, &lin, &rb, &yb, ff);
+        let got = gpu.read_f32(&yb, rows)?;
+        let want = fc::silu_down_add_t1_cpu(&gu, &wb, &bias, &res, rows, ff);
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "silu_down_add_t1 {}",
+            max_rel(&got, &want)
+        );
+    }
+    {
+        let (q_heads, kv_heads, cap, dim) = (14usize, 2usize, 64usize, 64usize);
+        let q_dim = q_heads * dim;
+        let kv_dim = kv_heads * dim;
+        let inv = (0..32)
+            .map(|i| 1e6f64.powf((2 * i) as f64 / 64.0).recip() as f32)
+            .collect::<Vec<_>>();
+        let rope = ops::RopeTables::from_inv_freq(&gpu, &inv, cap);
+        let cos_cpu = gpu.read_f32(&rope.cos, cap * 32)?;
+        let sin_cpu = gpu.read_f32(&rope.sin, cap * 32)?;
+        let kc = gpu.storage((kv_heads * cap * dim * 4) as u64, "test.llm.gqa.kc");
+        let vc = gpu.storage((kv_heads * cap * dim * 4) as u64, "test.llm.gqa.vc");
+        let mut kc_cpu = vec![0.0f32; kv_heads * cap * dim];
+        let mut vc_cpu = vec![0.0f32; kv_heads * cap * dim];
+        for pos in 0..=37usize {
+            let qkv: Vec<f32> = (0..q_dim + 2 * kv_dim)
+                .map(|i| ((i as f32 + pos as f32 * 7.0) * 0.031).sin() * 0.6)
+                .collect();
+            let qb = gpu.upload_f32(&qkv, "test.llm.gqa.qkv");
+            let yb = gpu.storage((q_dim * 4) as u64, "test.llm.gqa.attn");
+            ops.rope_kv_attend_gqa_t1_into(&qb, &rope, &kc, &vc, &yb, pos, q_heads, kv_heads, cap);
+            let got_attn = gpu.read_f32(&yb, q_dim)?;
+            let got_kc = gpu.read_f32(&kc, kv_heads * cap * dim)?;
+            let got_vc = gpu.read_f32(&vc, kv_heads * cap * dim)?;
+            let (want_attn, want_kc, want_vc) = fc::rope_kv_attend_gqa_t1_cpu(
+                &qkv, &cos_cpu, &sin_cpu, &kc_cpu, &vc_cpu, q_heads, kv_heads, cap, pos,
+            );
+            if [0, 1, 16, 37].contains(&pos) {
+                let max_abs = got_attn
+                    .iter()
+                    .zip(&want_attn)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    got_attn.iter().all(|v| v.is_finite()),
+                    "gqa pos{pos} produced non-finite attn"
+                );
+                assert!(max_abs < 1e-5, "gqa pos{pos} attn max_abs={max_abs}");
+                assert!(
+                    max_rel(&got_attn, &want_attn) < 1e-4,
+                    "gqa pos{pos} attn {}",
+                    max_rel(&got_attn, &want_attn)
+                );
+                assert!(
+                    max_rel(&got_kc, &want_kc) < 1e-4,
+                    "gqa pos{pos} kc {}",
+                    max_rel(&got_kc, &want_kc)
+                );
+                assert!(
+                    max_rel(&got_vc, &want_vc) < 1e-4,
+                    "gqa pos{pos} vc {}",
+                    max_rel(&got_vc, &want_vc)
+                );
+            }
+            kc_cpu = want_kc;
+            vc_cpu = want_vc;
+        }
+    }
+    {
+        let (t, q_dim, kv_dim) = (5usize, 896usize, 128usize);
+        let stride = q_dim + 2 * kv_dim;
+        let qkv: Vec<f32> = (0..t * stride).map(|i| i as f32 * 0.01).collect();
+        let qb = gpu.upload_f32(&qkv, "test.llm.split.qkv");
+        let (q, k, v) = ops.split_qkv(&qb, t, q_dim, kv_dim);
+        let gq = gpu.read_f32(&q, t * q_dim)?;
+        let ck = gpu.read_f32(&k, t * kv_dim)?;
+        let cv = gpu.read_f32(&v, t * kv_dim)?;
+        let mut wq = Vec::new();
+        let mut wk = Vec::new();
+        let mut wv = Vec::new();
+        for row in 0..t {
+            let base = row * stride;
+            wq.extend_from_slice(&qkv[base..base + q_dim]);
+            wk.extend_from_slice(&qkv[base + q_dim..base + q_dim + kv_dim]);
+            wv.extend_from_slice(&qkv[base + q_dim + kv_dim..base + stride]);
+        }
+        assert!(
+            max_rel(&gq, &wq) < 1e-4,
+            "split_qkv_q {}",
+            max_rel(&gq, &wq)
+        );
+        assert!(
+            max_rel(&ck, &wk) < 1e-4,
+            "split_qkv_k {}",
+            max_rel(&ck, &wk)
+        );
+        assert!(
+            max_rel(&cv, &wv) < 1e-4,
+            "split_qkv_v {}",
+            max_rel(&cv, &wv)
+        );
+
+        let (t, ff) = (5usize, 256usize);
+        let gu: Vec<f32> = (0..2 * t * ff)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.8)
+            .collect();
+        let gub = gpu.upload_f32(&gu, "test.llm.silupacked.gu");
+        let y = ops.silu_mul_packed(&gub, t, ff);
+        let got = gpu.read_f32(&y, t * ff)?;
+        let want: Vec<f32> = (0..t)
+            .flat_map(|r| {
+                let gur = &gu[r * 2 * ff..(r + 1) * 2 * ff];
+                (0..ff).map(move |c| {
+                    let g = gur[c];
+                    (g / (1.0 + (-g).exp())) * gur[ff + c]
+                })
+            })
+            .collect();
+        assert!(
+            max_rel(&got, &want) < 1e-4,
+            "silu_mul_packed {}",
+            max_rel(&got, &want)
+        );
+    }
+
+    for &(tok, group) in &[(6usize, 3usize), (2usize, 2usize)] {
+        let heads = 16usize;
+        let dim = 64usize;
+        let hstride = heads * dim;
+        let qkv: Vec<f32> = (0..tok * 3 * hstride)
+            .map(|i| (i as f32 * 0.031).sin() * 0.4)
+            .collect();
+        let inv = (0..32)
+            .map(|i| 10000f64.powf(-(2 * i) as f64 / 64.0) as f32)
+            .collect::<Vec<_>>();
+        let rope = ops::RopeTables::from_inv_freq(&gpu, &inv, 8);
+        let qb = gpu.upload_f32(&qkv, "test.fused.qkv");
+        let yb = gpu.storage((tok * hstride * 4) as u64, "test.fused.attn");
+        ops.small_group_rope_attend_into(&qb, &rope.cos, &rope.sin, &yb, tok, group, heads);
+        let got = gpu.read_f32(&yb, tok * hstride)?;
+        let cos_cpu = gpu.read_f32(&rope.cos, 8 * 32)?;
+        let sin_cpu = gpu.read_f32(&rope.sin, 8 * 32)?;
+        let want = fc::rope_attend_cpu(&qkv, &cos_cpu, &sin_cpu, tok, group, heads);
+        let max_abs = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs < 2e-6,
+            "group_rope_attend_t{tok}_g{group} max_abs={max_abs}"
+        );
+    }
+
     // A representative linear case (single-token vec4 path).
     let (k, rows) = (256usize, 64usize);
     let x = (0..k).map(|i| 0.05 + i as f32 * 0.001).collect::<Vec<_>>();
@@ -75,7 +513,13 @@ fn core_operator_gpu_cpu_parity() -> Result<()> {
     let xb = gpu.upload_f32(&x, "test.x");
     let wbuf = gpu.upload_bf16_bytes(&w, "test.w");
     let bb = gpu.upload_f32(&b, "test.b");
-    let lin = Lin { w: wbuf, b: bb, rows, in_features: k, id: 0 };
+    let lin = Lin {
+        w: wbuf,
+        b: bb,
+        rows,
+        in_features: k,
+        id: 0,
+    };
     let yb = ops.linear(&lin, &xb, 1)?;
     let got = gpu.read_f32(&yb, rows)?;
     let want: Vec<f32> = (0..rows)
@@ -88,7 +532,11 @@ fn core_operator_gpu_cpu_parity() -> Result<()> {
                 .sum()
         })
         .collect();
-    assert!(max_rel(&got, &want) < 1e-4, "linear {}", max_rel(&got, &want));
+    assert!(
+        max_rel(&got, &want) < 1e-4,
+        "linear {}",
+        max_rel(&got, &want)
+    );
     Ok(())
 }
 
@@ -104,7 +552,13 @@ fn cached_bind_refreshes_on_buffer_identity_change() -> Result<()> {
     }
     let wb = gpu.upload_bf16_bytes(&w, "test.w");
     let bb = gpu.upload_f32(&vec![0.0f32; n], "test.b");
-    let lin = Lin { w: wb, b: bb, rows: n, in_features: n, id: 123 };
+    let lin = Lin {
+        w: wb,
+        b: bb,
+        rows: n,
+        in_features: n,
+        id: 123,
+    };
     let x1 = gpu.upload_f32(&vec![1.0f32; n], "test.x1");
     let x2 = gpu.upload_f32(&vec![2.0f32; n], "test.x2");
     let y = gpu.storage((n * 4) as u64, "test.y");
@@ -114,7 +568,11 @@ fn cached_bind_refreshes_on_buffer_identity_change() -> Result<()> {
     let y1 = gpu.read_f32(&y, n)?;
     ops.linear_into_cached(&lin, &x2, &y, 1, 1, 2);
     let y2 = gpu.read_f32(&y, n)?;
-    assert!((y1[0] - n as f32).abs() < 1e-2, "unexpected y1[0]={}", y1[0]);
+    assert!(
+        (y1[0] - n as f32).abs() < 1e-2,
+        "unexpected y1[0]={}",
+        y1[0]
+    );
     assert!(
         (y2[0] - 2.0 * y1[0]).abs() < 1e-2,
         "stale cached bind: y1={} vs y2={}",

@@ -8,11 +8,12 @@
 
 use crate::dit::DitEngine;
 use crate::gpu::Gpu;
-use crate::qwen_lm::LlmEngine;
+use crate::qwen_lm::{LlmEngine, HIDDEN};
 use crate::vae::VaeEncoder;
 use crate::vae_dec::VaeDecoder;
 use crate::gpu::bulk_guard;
 use crate::ops::Lin;
+use wgpu::Buffer;
 use crate::weights::{bf16_widen, Weights};
 use anyhow::{bail, Result};
 use std::cell::OnceCell;
@@ -116,6 +117,10 @@ pub struct Pipeline {
     enc: OnceCell<VaeEncoder>,
     /// 192-dim CAMPlus space -> 896-dim LLM space (spk_head).
     spk: Lin,
+    // Persistent decode buffers. Steady-state decode never allocates.
+    hist_buf: Buffer,
+    lat_buf: Buffer,
+    latents_ring: Buffer,
 }
 
 /// What one decode loop produced.
@@ -148,8 +153,18 @@ impl Pipeline {
         }
         drop(_bulk);
         gpu.flush_wait();
+        // Weight uploads are now visible in VRAM: only here may the DiT
+        // precompute its constants on the GPU.
+        let mut dit = dit;
+        dit.precompute_constants()?;
         gpu.save_pipeline_cache();
-        Ok(Self { gpu, w, ops, llm, dit, dec, enc, spk })
+        let hist_buf = gpu.storage((LATENT_DIM * 4) as u64, "decode.hist");
+        let lat_buf = gpu.storage((LATENT_DIM * 4) as u64, "decode.lat");
+        let latents_ring = gpu.storage(
+            (MAX_CACHE_LEN * LATENT_DIM * 4) as u64,
+            "decode.latents_ring",
+        );
+        Ok(Self { gpu, w, ops, llm, dit, dec, enc, spk, hist_buf, lat_buf, latents_ring })
     }
 
     /// Token ids -> [T, 896] input embeddings (no speaker / latent rows).
@@ -202,8 +217,14 @@ impl Pipeline {
     ) -> Result<LoopTrace> {
         let t_pre = std::time::Instant::now();
         let mem_before = self.gpu.mem_stats().0;
-        let (mut z, mut prob) = self.llm.prefill_full(embeds, t)?;
-        nan_report("prefill.z", &z);
+        let (alloc_before, dispatch_before, submit_before) = {
+            let (nb, nd) = self.gpu.counters();
+            (nb, nd, self.gpu.submit_count())
+        };
+        let mut prob = self.llm.prefill_dev(embeds, t)?;
+        if std::env::var("MING_NAN_TRACE").is_ok() {
+            nan_report("prefill.z", &self.gpu.read_f32(self.llm.z_buf(), HIDDEN)?);
+        }
         let prefill = t_pre.elapsed();
         let mut dit_time = std::time::Duration::ZERO;
         let mut llm_time = std::time::Duration::ZERO;
@@ -216,6 +237,7 @@ impl Pipeline {
                     .copy_from_slice(&pl[(src + i) * LATENT_DIM..(src + i + 1) * LATENT_DIM]);
             }
         }
+        self.gpu.write_f32(&self.hist_buf, &history);
 
         // The reference decodes against a static 512-position cache:
         //   decode_budget = (MAX_CACHE_LEN - inputs_embeds.shape[1]) // patch
@@ -235,23 +257,39 @@ impl Pipeline {
         }
         let stop_trace = std::env::var("MING_STOP_TRACE").is_ok();
         let steps = p.max_decode_steps.min(budget);
-        let mut latents: Vec<f32> = Vec::new();
         let mut stopped_at = None;
         let mut pos = t;
 
+        let profile = std::env::var("MING_PROFILE").is_ok();
+        let trace = std::env::var("MING_NAN_TRACE").is_ok();
+        let key_append = 0xC000;
         for step in 0..steps {
             // The reference draws both up front, in this order, at every step.
             let nz = noise.draw(PATCH * LATENT_DIM);
             let sde = noise.draw(CFM_STEPS * PATCH * LATENT_DIM);
+            self.gpu.write_f32(&self.lat_buf, &nz);
+            if p.temperature > 0.0 {
+                self.dit.write_sde(&sde);
+            }
             let t_d = std::time::Instant::now();
-            let lat = self.dit.flow_sample_stoch(
-                &z, &history, &nz, &sde, p.cfg, p.sigma, p.temperature)?;
+            self.dit.flow_sample_dev(
+                self.llm.z_buf(), &self.hist_buf, &self.lat_buf,
+                p.cfg, p.sigma, p.temperature,
+            )?;
+            if profile {
+                self.gpu.flush_wait();
+            }
             dit_time += t_d.elapsed();
-            nan_report("cfm.latent", &lat);
+            if trace {
+                nan_report("cfm.latent", &self.gpu.read_f32(&self.lat_buf, LATENT_DIM)?);
+            }
             if stop_trace {
                 println!("    step {step:2}: stop_prob {:.6}", prob[1]);
             }
-            latents.extend_from_slice(&lat);
+            self.ops.append_latent_and_hist_cached(
+                &self.lat_buf, &self.latents_ring, &self.hist_buf,
+                step, LATENT_DIM, key_append,
+            );
 
             let done = prob[1] > 0.5 && step > 3;
             if done {
@@ -260,31 +298,35 @@ impl Pipeline {
             }
 
             let t_l = std::time::Instant::now();
-            let emb = self.project_latent(&lat)?;
-            nan_report("agg.emb", &emb);
-            let (z2, p2) = self.llm.step(&emb, pos)?;
-            nan_report("llm.z", &z2);
+            self.dit.agg_forward_dev(&self.lat_buf, self.llm.x0_buf())?;
+            if trace {
+                nan_report("agg.emb", &self.gpu.read_f32(self.llm.x0_buf(), HIDDEN)?);
+            }
+            prob = self.llm.step_dev(pos)?; // the only 8-byte readback per step
+            if trace {
+                nan_report("llm.z", &self.gpu.read_f32(self.llm.z_buf(), HIDDEN)?);
+            }
             llm_time += t_l.elapsed();
-            z = z2;
-            prob = p2;
             pos += PATCH;
-
-            // shift the history left by PATCH and append the new patch
-            let keep = HISTORY - PATCH;
-            history.copy_within(PATCH * LATENT_DIM..HISTORY * LATENT_DIM, 0);
-            history[keep * LATENT_DIM..].copy_from_slice(&lat);
         }
 
-        let n_latents = latents.len() / LATENT_DIM;
+        let n_latents = stopped_at.map_or(steps, |s| s + 1);
+        let latents = self.gpu.read_f32(
+            &self.latents_ring, n_latents * LATENT_DIM,
+        )?;
         if std::env::var("MING_MEM").is_ok() {
             let (cum, peak) = self.gpu.mem_stats();
             let (nb, nd) = self.gpu.counters();
             println!(
-                "  mem decode    : {:.1} MiB in {} buffers, {} dispatches for {} latents, \
+                "  mem decode    : {:.1} MiB in {} buffers (+{} allocs), {} dispatches / {} submits (+{} / +{}) for {} latents, \
                  peak window {:.1} MiB",
                 (cum - mem_before) as f64 / 1048576.0,
                 nb,
+                nb - alloc_before,
                 nd,
+                self.gpu.submit_count(),
+                nd - dispatch_before,
+                self.gpu.submit_count() - submit_before,
                 n_latents,
                 peak as f64 / 1048576.0
             );

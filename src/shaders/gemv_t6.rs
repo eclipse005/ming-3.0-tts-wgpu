@@ -21,7 +21,31 @@
 /// `in4` must be a multiple of `unroll * lanes`; callers guarantee
 /// `in_features % 256 == 0`, i.e. `in4 % 32 == 0`, so this holds for
 /// `lanes in {8, 32}` with `unroll in {1, 2, 4}`.
-pub fn gemv_t6_vec4(lanes: u32, threads: u32, rpl: u32, unroll: u32, guarded: bool, tok: u32) -> String {
+pub fn gemv_t6_vec4(
+    lanes: u32,
+    threads: u32,
+    rpl: u32,
+    unroll: u32,
+    guarded: bool,
+    tok: u32,
+) -> String {
+    gemv_t6_vec4_sg(lanes, threads, rpl, unroll, guarded, tok, false)
+}
+
+/// Subgroup variant with exactly the same shape as [`gemv_t6_vec4`]. For
+/// `lanes == 8`, each subgroup owns its own `rpl` rows and reduces with XOR
+/// masks 4/2/1 only: zero barriers, zero shared memory, and correct for any
+/// subgroup size because the reduction never crosses subgroup boundaries.
+#[allow(clippy::too_many_arguments)] // kernel tuning parameters are orthogonal
+pub fn gemv_t6_vec4_sg(
+    lanes: u32,
+    threads: u32,
+    rpl: u32,
+    unroll: u32,
+    guarded: bool,
+    tok: u32,
+    subgroup: bool,
+) -> String {
     assert!(lanes > 0 && 32 % lanes == 0, "lanes must divide a warp");
     assert!(threads.is_multiple_of(32) && threads.is_multiple_of(lanes));
     assert!(rpl >= 1 && unroll >= 1);
@@ -29,6 +53,7 @@ pub fn gemv_t6_vec4(lanes: u32, threads: u32, rpl: u32, unroll: u32, guarded: bo
     let rows_per_wg = rowgroups * rpl;
     let first_step = lanes / 2;
     let stride = lanes * unroll;
+    let sg = subgroup && lanes == 8;
 
     let mut decl = String::new();
     for m in 0..rpl {
@@ -113,15 +138,47 @@ pub fn gemv_t6_vec4(lanes: u32, threads: u32, rpl: u32, unroll: u32, guarded: bo
         }
     }
 
-    let mut reduce = String::new();
-    for m in 0..rpl {
-        for t in 0..tok {
-            let i = format!("red[rl * {rpl}u + {m}u][{t}]");
+    let (shared, store_in, barrier) = if sg {
+        let mut sums = Vec::new();
+        let mut store_in = String::new();
+        let mut reduce = String::new();
+        for m in 0..rpl {
+            for t in 0..tok {
+                let sum = format!("sum_{m}_{t}");
+                sums.push(sum.clone());
+                store_in.push_str(&format!("    var {sum} = a{m}_{t};\n"));
+            }
+        }
+        for sum in &sums {
             reduce.push_str(&format!(
-                "            {i}[lane] = {i}[lane] + {i}[lane + s];\n"
+                "    {sum} = {sum} + subgroupShuffleXor({sum}, 4u);\n\
+                 \x20   {sum} = {sum} + subgroupShuffleXor({sum}, 2u);\n\
+                 \x20   {sum} = {sum} + subgroupShuffleXor({sum}, 1u);\n"
             ));
         }
-    }
+        (String::new(), store_in, reduce)
+    } else {
+        let mut store_in = String::new();
+        let mut reduce = String::new();
+        for m in 0..rpl {
+            for t in 0..tok {
+                store_in.push_str(&format!(
+                    "    red[rl * {rpl}u + {m}u][{t}][lane] = a{m}_{t};\n"
+                ));
+                let i = format!("red[rl * {rpl}u + {m}u][{t}]");
+                reduce.push_str(&format!(
+                    "            {i}[lane] = {i}[lane] + {i}[lane + s];\n"
+                ));
+            }
+        }
+        (
+            format!("var<workgroup> red: array<array<array<f32, {lanes}>, {tok}>, {rows_per_wg}>;\n"),
+            store_in,
+            format!(
+                "    workgroupBarrier();\n    var s = {first_step}u;\n    loop {{\n        if (s == 0u) {{ break; }}\n        if (lane < s) {{\n{reduce}        }}\n        workgroupBarrier();\n        s = s / 2u;\n    }}\n",
+            ),
+        )
+    };
 
     let mut store = String::new();
     for m in 0..rpl {
@@ -145,22 +202,16 @@ pub fn gemv_t6_vec4(lanes: u32, threads: u32, rpl: u32, unroll: u32, guarded: bo
             } else {
                 (String::new(), String::new(), format!("{t}u * p.rows + row"))
             };
+            let value = if sg {
+                format!("sum_{m}_{t}")
+            } else {
+                format!("red[rl * {rpl}u + {m}u][{t}][0]")
+            };
             store.push_str(&open);
-            store.push_str(&format!(
-                "            y[{idx}] = red[rl * {rpl}u + {m}u][{t}][0] + bias;\n"
-            ));
+            store.push_str(&format!("            y[{idx}] = {value} + bias;\n"));
             store.push_str(&close);
         }
         store.push_str("        }\n");
-    }
-
-    let mut store_in = String::new();
-    for m in 0..rpl {
-        for t in 0..tok {
-            store_in.push_str(&format!(
-                "    red[rl * {rpl}u + {m}u][{t}][lane] = a{m}_{t};\n"
-            ));
-        }
     }
 
     format!(
@@ -170,8 +221,7 @@ pub fn gemv_t6_vec4(lanes: u32, threads: u32, rpl: u32, unroll: u32, guarded: bo
 @group(0) @binding(2) var<storage, read> x: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> b: array<f32>;
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;
-var<workgroup> red: array<array<array<f32, {lanes}>, {tok}>, {rows_per_wg}>;
-
+{shared}
 fn bf_lo(u: u32) -> f32 {{ return bitcast<f32>((u & 0xFFFFu) << 16u); }}
 fn bf_hi(u: u32) -> f32 {{ return bitcast<f32>(u & 0xFFFF0000u); }}
 
@@ -179,10 +229,8 @@ fn bf_hi(u: u32) -> f32 {{ return bitcast<f32>(u & 0xFFFF0000u); }}
 fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
-) {{
-    let lane = lid.x % {lanes}u;
-    let rl = lid.x / {lanes}u;
-    let r0 = wg.x * {rows_per_wg}u + rl * {rpl}u;
+{sg_builtins}) {{
+{row_setup}    let r0 = wg.x * {rows_per_wg}u + rl * {rpl}u;
     let inw = p.in_words;
     let in4 = inw / 4u;
     let x4 = inw / 2u;
@@ -194,19 +242,26 @@ fn main(
 {body}            g = g + {stride}u;
         }}
     }}
-{store_in}    workgroupBarrier();
-    var s = {first_step}u;
-    loop {{
-        if (s == 0u) {{ break; }}
-        if (lane < s) {{
-{reduce}        }}
-        workgroupBarrier();
-        s = s / 2u;
-    }}
-    if (lane == 0u) {{
+{store_in}{barrier}    if (lane == 0u) {{
 {store}    }}
 }}
-"#
+"#,
+        sg_builtins = if sg {
+            "    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_id: u32,
+"
+        } else {
+            ""
+        },
+        row_setup = if sg {
+            "    let lane = sg_id % 8u;
+    let rl = (lid.x / sg_size) * (sg_size / 8u) + sg_id / 8u;
+"
+        } else {
+            "    let lane = lid.x % 8u;
+    let rl = lid.x / 8u;
+"
+        },
     )
 }
 

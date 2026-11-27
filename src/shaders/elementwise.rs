@@ -3,7 +3,7 @@
 /// RMSNorm over the last dim, one row per workgroup (256 lanes), f32 I/O.
 /// Layout matches Qwen2/RMSNorm: x * w * rsqrt(mean(x^2) + eps).
 pub const RMSNORM: &str = r#"
-struct Params { n: u32, eps: f32, }
+struct Params { n: u32, eps: f32, row_offset: u32, _pad: u32, }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read> w: array<f32>;
@@ -15,8 +15,7 @@ fn main(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let row = wg.x;
-    let base = row * p.n;
+    let base = (wg.x + p.row_offset) * p.n;
     var acc = 0.0;
     var i = lid.x;
     loop {
@@ -27,7 +26,6 @@ fn main(
     }
     red[lid.x] = acc;
     workgroupBarrier();
-    var s = 0.0;
     // tree reduce 256 partials by the first warp
     if (lid.x < 128u) { red[lid.x] = red[lid.x] + red[lid.x + 128u]; }
     workgroupBarrier();
@@ -43,13 +41,238 @@ fn main(
     workgroupBarrier();
     if (lid.x < 2u) { red[lid.x] = red[lid.x] + red[lid.x + 2u]; }
     workgroupBarrier();
-    s = red[0u] + red[1u];
-    let inv = 1.0 / sqrt(s / f32(p.n) + p.eps);
+    let inv = 1.0 / sqrt((red[0u] + red[1u]) / f32(p.n) + p.eps);
     i = lid.x;
     loop {
         if (i >= p.n) { break; }
-        y[base + i] = x[base + i] * inv * w[i];
+        y[(wg.x * p.n) + i] = x[base + i] * inv * w[i];
         i = i + 256u;
+    }
+}
+"#;
+
+/// Subgroup variant of RMSNORM. `subgroup_size` is queried from the builtin,
+/// so the same source runs on Warp32, Wave64 and Intel's 8..32 lanes. There
+/// is deliberately no `enable subgroups;` directive: wgpu 30 rejects it.
+pub const RMSNORM_SG: &str = r#"
+struct Params { n: u32, eps: f32, row_offset: u32, _pad: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+var<workgroup> sg_red: array<f32, 32>;
+var<workgroup> inv_sh: f32;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_id: u32,
+) {
+    let base = (wg.x + p.row_offset) * p.n;
+    var acc = 0.0;
+    var i = lid.x;
+    loop {
+        if (i >= p.n) { break; }
+        let v = x[base + i];
+        acc = acc + v * v;
+        i = i + 256u;
+    }
+    let s = subgroupAdd(acc);
+    if (sg_id == 0u) { sg_red[lid.x / sg_size] = s; }
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        var tot = 0.0;
+        let n_sg = 256u / sg_size;
+        for (var k = 0u; k < n_sg; k = k + 1u) { tot = tot + sg_red[k]; }
+        inv_sh = 1.0 / sqrt(tot / f32(p.n) + p.eps);
+    }
+    workgroupBarrier();
+    i = lid.x;
+    loop {
+        if (i >= p.n) { break; }
+        y[(wg.x * p.n) + i] = x[base + i] * inv_sh * w[i];
+        i = i + 256u;
+    }
+}
+"#;
+
+/// Normalize two named rows of `x` into rows 0 and 1 of `y`; one workgroup
+/// per destination row, dispatched with (2, 1).
+pub const RMSNORM_TWO_ROWS: &str = r#"
+struct Params { n: u32, eps: f32, r0: u32, r1: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+var<workgroup> red: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let src_row = select(p.r0, p.r1, wg.x == 1u);
+    let src_base = src_row * p.n;
+    let dst_base = wg.x * p.n;
+    var acc = 0.0;
+    var i = lid.x;
+    loop {
+        if (i >= p.n) { break; }
+        let v = x[src_base + i];
+        acc = acc + v * v;
+        i = i + 256u;
+    }
+    red[lid.x] = acc;
+    workgroupBarrier();
+    if (lid.x < 128u) { red[lid.x] = red[lid.x] + red[lid.x + 128u]; }
+    workgroupBarrier();
+    if (lid.x < 64u) { red[lid.x] = red[lid.x] + red[lid.x + 64u]; }
+    workgroupBarrier();
+    if (lid.x < 32u) { red[lid.x] = red[lid.x] + red[lid.x + 32u]; }
+    workgroupBarrier();
+    if (lid.x < 16u) { red[lid.x] = red[lid.x] + red[lid.x + 16u]; }
+    workgroupBarrier();
+    if (lid.x < 8u) { red[lid.x] = red[lid.x] + red[lid.x + 8u]; }
+    workgroupBarrier();
+    if (lid.x < 4u) { red[lid.x] = red[lid.x] + red[lid.x + 4u]; }
+    workgroupBarrier();
+    if (lid.x < 2u) { red[lid.x] = red[lid.x] + red[lid.x + 2u]; }
+    workgroupBarrier();
+    let inv = 1.0 / sqrt((red[0u] + red[1u]) / f32(p.n) + p.eps);
+    i = lid.x;
+    loop {
+        if (i >= p.n) { break; }
+        y[dst_base + i] = x[src_base + i] * inv * w[i];
+        i = i + 256u;
+    }
+}
+"#;
+
+pub const RMSNORM_TWO_ROWS_SG: &str = r#"
+struct Params { n: u32, eps: f32, r0: u32, r1: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+var<workgroup> sg_red: array<f32, 32>;
+var<workgroup> inv_sh: f32;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_id: u32,
+) {
+    let src_row = select(p.r0, p.r1, wg.x == 1u);
+    let src_base = src_row * p.n;
+    let dst_base = wg.x * p.n;
+    var acc = 0.0;
+    var i = lid.x;
+    loop {
+        if (i >= p.n) { break; }
+        let v = x[src_base + i];
+        acc = acc + v * v;
+        i = i + 256u;
+    }
+    let s = subgroupAdd(acc);
+    if (sg_id == 0u) { sg_red[lid.x / sg_size] = s; }
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        var tot = 0.0;
+        let n_sg = 256u / sg_size;
+        for (var k = 0u; k < n_sg; k = k + 1u) { tot = tot + sg_red[k]; }
+        inv_sh = 1.0 / sqrt(tot / f32(p.n) + p.eps);
+    }
+    workgroupBarrier();
+    i = lid.x;
+    loop {
+        if (i >= p.n) { break; }
+        y[dst_base + i] = x[src_base + i] * inv_sh * w[i];
+        i = i + 256u;
+    }
+}
+"#;
+
+/// Exact f32 two-row stop-head dot product. Dispatched with (2, 1).
+pub const STOP_HEAD_F32: &str = r#"
+struct Params { dim: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> z: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+var<workgroup> red: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let row = wg.x;
+    let base = row * p.dim;
+    var acc = 0.0;
+    var i = lid.x;
+    loop {
+        if (i >= p.dim) { break; }
+        acc = acc + z[i] * w[base + i];
+        i = i + 256u;
+    }
+    red[lid.x] = acc;
+    workgroupBarrier();
+    if (lid.x < 128u) { red[lid.x] = red[lid.x] + red[lid.x + 128u]; }
+    workgroupBarrier();
+    if (lid.x < 64u) { red[lid.x] = red[lid.x] + red[lid.x + 64u]; }
+    workgroupBarrier();
+    if (lid.x < 32u) { red[lid.x] = red[lid.x] + red[lid.x + 32u]; }
+    workgroupBarrier();
+    if (lid.x < 16u) { red[lid.x] = red[lid.x] + red[lid.x + 16u]; }
+    workgroupBarrier();
+    if (lid.x < 8u) { red[lid.x] = red[lid.x] + red[lid.x + 8u]; }
+    workgroupBarrier();
+    if (lid.x < 4u) { red[lid.x] = red[lid.x] + red[lid.x + 4u]; }
+    workgroupBarrier();
+    if (lid.x < 2u) { red[lid.x] = red[lid.x] + red[lid.x + 2u]; }
+    workgroupBarrier();
+    if (lid.x == 0u) { out[row] = red[0u] + red[1u] + b[row]; }
+}
+"#;
+
+pub const STOP_HEAD_F32_SG: &str = r#"
+struct Params { dim: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> z: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+var<workgroup> sg_red: array<f32, 32>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_id: u32,
+) {
+    let row = wg.x;
+    let base = row * p.dim;
+    var acc = 0.0;
+    var i = lid.x;
+    loop {
+        if (i >= p.dim) { break; }
+        acc = acc + z[i] * w[base + i];
+        i = i + 256u;
+    }
+    let s = subgroupAdd(acc);
+    if (sg_id == 0u) { sg_red[lid.x / sg_size] = s; }
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        var tot = 0.0;
+        let n_sg = 256u / sg_size;
+        for (var k = 0u; k < n_sg; k = k + 1u) { tot = tot + sg_red[k]; }
+        out[row] = tot + b[row];
     }
 }
 "#;
@@ -215,6 +438,8 @@ struct Params {
     k: f32,
     off: u32,       // where the cond prediction starts
     off_null: u32,  // where the null prediction starts
+    sde_off: u32,   // where this step's noise starts inside `sde`
+    _pad: u32,
 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> pred: array<f32>;
@@ -230,7 +455,31 @@ fn main(
     if (i < p.n) {
         let pc = pred[p.off + i];
         let nc = nullp[p.off_null + i];
-        y[i] = y[i] + (pc + (pc - nc) * p.cfg) * p.dt + p.k * sde[i];
+        y[i] = y[i] + (pc + (pc - nc) * p.cfg) * p.dt + p.k * sde[p.sde_off + i];
+    }
+}
+"#;
+
+/// Copy one latent patch into the ring and, in the same dispatch, into the
+/// single-slot history buffer. Two read_write bindings (produced by
+/// `nn::kernel_rw`) keep this a zero-allocation, zero-readback append.
+pub const APPEND_LATENT_HIST: &str = r#"
+struct Params { step: u32, dim: u32, }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> lat: array<f32>;
+@group(0) @binding(2) var<storage, read_write> ring: array<f32>;
+@group(0) @binding(3) var<storage, read_write> hist: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let i = wg.x * 64u + lid.x;
+    if (i < p.dim) {
+        let v = lat[i];
+        ring[p.step * p.dim + i] = v;
+        hist[i] = v;
     }
 }
 "#;

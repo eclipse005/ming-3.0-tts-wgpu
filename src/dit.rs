@@ -2,7 +2,7 @@
 //! blocks) reusing the M1 kernel family, plus the CFM Euler sampler.
 
 use crate::gpu::{BufRef, Gpu};
-use crate::ops::{AttendParams, Lin, Ops, RopeTables};
+use crate::ops::{Lin, Ops, RopeTables};
 use crate::weights::Weights;
 use anyhow::{bail, Result};
 use std::rc::Rc;
@@ -15,7 +15,6 @@ pub const XFF: usize = 4096;
 /// KV cache capacity per head for the DiT. One token per block is all the
 /// sampler ever puts there, so this is headroom, not a requirement; it is now
 /// a kernel parameter instead of a literal inside the shader.
-pub const DIT_KV_CAP: usize = 512;
 pub const STEPS: usize = 10;
 
 /// Persistent activation scratch for the DiT/aggregator.
@@ -26,32 +25,42 @@ pub const STEPS: usize = 10;
 /// ~150 of them per forward.
 struct Scratch {
     h: [Buffer; 2],
-    a: Buffer,
-    a2: Buffer,
-    q: Buffer,
-    k: Buffer,
-    v: Buffer,
+    qkv: Buffer,
     attn: Buffer,
-    o: Buffer,
-    fi: Buffer,
     g: Buffer,
     seq: Buffer,
+    // Per-step CFM constants/precompute and final-layer rows 2 & 5.
+    ce_c: Buffer,
+    xh: Buffer,
+    xn: Buffer,
+    y_c: Buffer,
+    fin2: Buffer,
+    pair2: Buffer,
+    agg_xn: Buffer,
+    agg_fin1: Buffer,
+    sde_zero: Buffer,
+    sde_all: Buffer,
+    // Host-facing aggregator output only.
+    agg_out: Buffer,
 }
 
-const S_A: u64 = 3;
-const S_A2: u64 = 4;
-const S_Q: u64 = 5;
-const S_K: u64 = 6;
-const S_V: u64 = 7;
-const S_ATTN: u64 = 8;
-const S_O: u64 = 9;
-const S_FI: u64 = 10;
-const S_G: u64 = 11;
+const S_Z: u64 = 12;
+const S_CE_C: u64 = 13;
+const S_HIST: u64 = 14;
+const S_XH: u64 = 15;
+const S_LAT: u64 = 16;
+const S_XN: u64 = 17;
+const S_FIN2: u64 = 18;
+const S_PAIR2: u64 = 19;
+const S_AGG_XN: u64 = 20;
+const S_AGG_FIN1: u64 = 21;
+const S_LLM_X0: u64 = 22;
+const KEY_FIN_RMS: u64 = 0xA001;
+const KEY_AGG_RMS: u64 = 0xA002;
+const KEY_AGG_PACK: u64 = 0xA003;
 
 struct XBlock {
-    q: Lin,
-    k: Lin,
-    v: Lin,
+    qkv: Lin,
     o: Lin,
     ff_in: Lin,
     ff_out: Lin,
@@ -84,10 +93,95 @@ pub struct DitEngine {
     // per decode step now that dispatches are batched (the GPU cannot recycle
     // a buffer while a recording references it) -- that is what ran the card
     // out of memory. Only one block is ever in flight, so one pair suffices.
-    kv_k: Buffer,
-    kv_v: Buffer,
     scratch: Scratch,
+    tm2_steps: Option<[Buffer; STEPS]>,
+    y_null_steps: Option<[Buffer; STEPS]>,
     ops: Rc<Ops>,
+}
+
+/// Host fallback for the grouped GPT-J RoPE attention used only by the
+/// hypothetical `t > 6` path. Production DiT/Aggregator calls use the fused
+/// GPU kernel directly.
+fn grouped_rope_attend_cpu(
+    qkv: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    t: usize,
+    group: usize,
+    heads: usize,
+) -> Vec<f32> {
+    let dim = 64;
+    let hstride = heads * dim;
+    let stride = 3 * hstride;
+    let scale = 1.0 / (dim as f32).sqrt();
+    let mut q = qkv.to_vec();
+    for row in 0..t {
+        let pos = (row % group) * 32;
+        for head in 0..heads {
+            let base = row * stride + head * dim;
+            for i in 0..32 {
+                let a = base + 2 * i;
+                let c = cos[pos + i];
+                let s = sin[pos + i];
+                let x0 = q[a];
+                let x1 = q[a + 1];
+                q[a] = x0 * c - x1 * s;
+                q[a + 1] = x1 * c + x0 * s;
+            }
+        }
+    }
+    let mut y = vec![0.0f32; t * hstride];
+    for row in 0..t {
+        let gbase = (row / group) * group;
+        for head in 0..heads {
+            let qb = row * stride + head * dim;
+            let mut scores = vec![0.0f32; group];
+            for (kp, score) in scores.iter_mut().enumerate() {
+                let kb = (gbase + kp) * stride + hstride + head * dim;
+                let mut s = 0.0;
+                for i in 0..32 {
+                    let c = cos[kp * 32 + i];
+                    let sn = sin[kp * 32 + i];
+                    let k0 = qkv[kb + 2 * i];
+                    let k1 = qkv[kb + 2 * i + 1];
+                    s += q[qb + 2 * i] * (k0 * c - k1 * sn)
+                        + q[qb + 2 * i + 1] * (k1 * c + k0 * sn);
+                }
+                *score = s * scale;
+            }
+            let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let ex: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+            let den: f32 = ex.iter().sum();
+            for d in 0..dim {
+                let mut acc = 0.0;
+                for (kp, w) in ex.iter().enumerate() {
+                    acc += w * qkv[(gbase + kp) * stride + 2 * hstride + head * dim + d];
+                }
+                y[row * hstride + head * dim + d] = acc / den;
+            }
+        }
+    }
+    y
+}
+
+/// EPSS timesteps and Euler steps for n=10, sway coef -1.0 (f32 math like
+/// torch). Kept in one place so the host reference and the GPU precompute
+/// cannot drift apart.
+pub(crate) fn epss_steps() -> ([f32; STEPS + 1], [f32; STEPS]) {
+    let idx = [0usize, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32];
+    let dtv = 1.0f32 / 32.0;
+    let mut tv = [0f32; STEPS + 1];
+    for (i, &ix) in idx.iter().enumerate() {
+        tv[i] = dtv * ix as f32;
+    }
+    for v in tv.iter_mut() {
+        *v += -((std::f32::consts::PI / 2.0 * *v).cos() - 1.0 + *v);
+    }
+    let mut dt = [0f32; STEPS];
+    for (i, d) in dt.iter_mut().enumerate() {
+        *d = tv[i + 1] - tv[i];
+    }
+    (tv, dt)
 }
 
 /// Elementwise add of two equal-length slices (diagnostic paths only).
@@ -104,9 +198,16 @@ impl DitEngine {
             .map(|i| {
                 let b = format!("flowloss.cfm.model.blocks.{i}");
                 Ok(XBlock {
-                    q: lin(&format!("{b}.attn.to_q"), XH, XH)?,
-                    k: lin(&format!("{b}.attn.to_k"), XH, XH)?,
-                    v: lin(&format!("{b}.attn.to_v"), XH, XH)?,
+                    qkv: Lin::load_concat(
+                        &gpu,
+                        w,
+                        &[
+                            (&format!("{b}.attn.to_q"), XH),
+                            (&format!("{b}.attn.to_k"), XH),
+                            (&format!("{b}.attn.to_v"), XH),
+                        ],
+                        XH,
+                    )?,
                     o: lin(&format!("{b}.attn.to_out.0"), XH, XH)?,
                     ff_in: lin(&format!("{b}.mlp.ff.0.0"), XFF, XH)?,
                     ff_out: lin(&format!("{b}.mlp.ff.2"), XH, XFF)?,
@@ -119,9 +220,16 @@ impl DitEngine {
             .map(|i| {
                 let b = format!("linear_proj_audio.blocks.{i}");
                 Ok(XBlock {
-                    q: lin(&format!("{b}.attn.to_q"), XH, XH)?,
-                    k: lin(&format!("{b}.attn.to_k"), XH, XH)?,
-                    v: lin(&format!("{b}.attn.to_v"), XH, XH)?,
+                    qkv: Lin::load_concat(
+                        &gpu,
+                        w,
+                        &[
+                            (&format!("{b}.attn.to_q"), XH),
+                            (&format!("{b}.attn.to_k"), XH),
+                            (&format!("{b}.attn.to_v"), XH),
+                        ],
+                        XH,
+                    )?,
                     o: lin(&format!("{b}.attn.to_out.0"), XH, XH)?,
                     ff_in: lin(&format!("{b}.mlp.ff.0.0"), XFF, XH)?,
                     ff_out: lin(&format!("{b}.mlp.ff.2"), XH, XFF)?,
@@ -151,16 +259,21 @@ impl DitEngine {
             let mk = |bytes: usize, label: &str| gpu.storage((bytes * 4) as u64, label);
             Scratch {
                 h: [mk(6 * XH, "scratch.h0"), mk(6 * XH, "scratch.h1")],
-                a: mk(6 * XH, "scratch.a"),
-                a2: mk(6 * XH, "scratch.a2"),
-                q: mk(6 * XH, "scratch.q"),
-                k: mk(6 * XH, "scratch.k"),
-                v: mk(6 * XH, "scratch.v"),
+                qkv: mk(6 * 3 * XH, "scratch.qkv"),
                 attn: mk(6 * XH, "scratch.attn"),
-                o: mk(6 * XH, "scratch.o"),
-                fi: mk(6 * XFF, "scratch.fi"),
                 g: mk(6 * XFF, "scratch.g"),
                 seq: mk(6 * XH, "scratch.seq"),
+                ce_c: mk(XH, "scratch.ce_c"),
+                xh: mk(XH, "scratch.xh"),
+                xn: mk(XH, "scratch.xn"),
+                y_c: mk(XH, "scratch.y_c"),
+                fin2: mk(2 * XH, "scratch.fin2"),
+                pair2: mk(2 * ZC, "scratch.pair2"),
+                agg_xn: mk(XH, "scratch.agg_xn"),
+                agg_fin1: mk(XH, "scratch.agg_fin1"),
+                sde_zero: mk(ZC, "scratch.sde_zero"),
+                sde_all: mk(STEPS * ZC, "scratch.sde_all"),
+                agg_out: mk(896, "scratch.agg_out"),
             }
         };
         Ok(Self {
@@ -182,9 +295,9 @@ impl DitEngine {
             rope,
             ones_1024: gpu.upload_f32(&vec![1.0; XH], "ones"),
             zero_c: gpu.upload_f32(&vec![0.0; 896], "zero_c"),
-            kv_k: gpu.storage((XHEADS * 512 * 64 * 4) as u64, "x.kv_k"),
-            kv_v: gpu.storage((XHEADS * 512 * 64 * 4) as u64, "x.kv_v"),
             scratch,
+            tm2_steps: None,
+            y_null_steps: None,
             ops,
             gpu,
         })
@@ -221,12 +334,12 @@ impl DitEngine {
         t: usize,
         group: usize,
     ) -> Result<BufRef> {
-        // Fast path: all production DiT/aggregator calls fit the six-row
-        // scratch. Buffers and bind groups stay fixed across CFM steps.
-        if t <= 6 && std::env::var("MING_SCRATCH").map_or(true, |v| v != "0") {
+        // Five cached dispatches per block for every production DiT/Agg call:
+        // norm+QKV, grouped RoPE+Attend, GEMV+residual, norm+FF+GELU,
+        // GEMV+residual. `group == 0` is the aggregator's single group of 2.
+        if (t == 6 && group == 3) || (t == 2 && (group == 0 || group == 2)) {
             let s = &self.scratch;
-            // DiT and aggregator both have eight blocks and share the scratch,
-            // so their non-weight cache keys need distinct namespaces.
+            let g = if group == 0 { 2 } else { group };
             let tag = if std::ptr::eq(blocks.as_ptr(), self.blocks.as_ptr()) {
                 0
             } else {
@@ -235,91 +348,44 @@ impl DitEngine {
             let mut h = BufRef::Owned(seq.clone());
             for (bi, b) in blocks.iter().enumerate() {
                 let kb = tag | ((bi as u64) << 8);
-                let h_out = &s.h[0];
-                let h_tmp = &s.h[1];
-                self.ops
-                    .rms_into_cached(&h, &b.n1, &s.a, t, XH, kb | 0x10);
-                self.ops
-                    .linear_into_cached(&b.q, &s.a, &s.q, t, S_A, S_Q);
-                self.ops
-                    .linear_into_cached(&b.k, &s.a, &s.k, t, S_A, S_K);
-                self.ops
-                    .linear_into_cached(&b.v, &s.a, &s.v, t, S_A, S_V);
-                if group == 0 {
-                    self.ops
-                        .rope_cached(0x5A, &self.rope, &s.q, XHEADS, 1, 0, t, 0);
-                    self.ops
-                        .rope_cached(0x5B, &self.rope, &s.k, XHEADS, 1, 0, t, 0);
-                } else {
-                    let mut row = 0;
-                    while row < t {
-                        self.ops
-                            .rope_cached(0x5A, &self.rope, &s.q, XHEADS, 1, 0, group, row);
-                        self.ops
-                            .rope_cached(0x5B, &self.rope, &s.k, XHEADS, 1, 0, group, row);
-                        row += group;
-                    }
-                }
-                let kc = &self.kv_k;
-                let vc = &self.kv_v;
-                self.ops
-                    .kv_write_cached(0x5C, &s.k, kc, t, 0, 512, XHEADS);
-                self.ops
-                    .kv_write_cached(0x5D, &s.v, vc, t, 0, 512, XHEADS);
-                let mut ap = AttendParams::full(t, 64, XH, DIT_KV_CAP);
-                if group > 0 {
-                    ap = ap.with_group(group);
-                }
-                self.ops
-                    .attend_into_cached(&ap, &s.q, kc, vc, &s.attn, XHEADS, 0xA77E);
-                self.ops
-                    .linear_into_cached(&b.o, &s.attn, &s.o, t, S_ATTN, S_O);
-                self.ops
-                    .add_into_cached(&h, &s.o, h_tmp, t * XH, kb | 0x12);
-                self.ops
-                    .rms_into_cached(h_tmp, &b.n2, &s.a2, t, XH, kb | 0x11);
-                self.ops
-                    .linear_into_cached(&b.ff_in, &s.a2, &s.fi, t, S_A2, S_FI);
-                self.ops
-                    .gelu_into_cached(&s.fi, &s.g, t * XFF, kb | 0x14);
-                // s.o is dead after the attention residual, so reuse it here.
-                self.ops
-                    .linear_into_cached(&b.ff_out, &s.g, &s.o, t, S_G, S_O);
-                self.ops
-                    .add_into_cached(h_tmp, &s.o, h_out, t * XH, kb | 0x13);
+                let (h_tmp, h_out) = (&s.h[1], &s.h[0]);
+                self.ops.rmsnorm_gemv_into_cached(
+                    &h, &b.n1, &b.qkv, &s.qkv, t, XH, kb | 0x10,
+                );
+                self.ops.small_group_rope_attend_into_cached(
+                    &s.qkv, &self.rope.cos, &self.rope.sin, &s.attn, t, g, XHEADS,
+                    0xA70 + kb,
+                );
+                self.ops.gemv_add_into_cached(
+                    &s.attn, &b.o, &h, h_tmp, t, XH, kb | 0x12,
+                );
+                self.ops.rmsnorm_gemv_gelu_into_cached(
+                    h_tmp, &b.n2, &b.ff_in, &s.g, t, XH, kb | 0x11,
+                );
+                self.ops.gemv_add_into_cached(
+                    &s.g, &b.ff_out, h_tmp, h_out, t, XFF, kb | 0x13,
+                );
                 h = BufRef::Owned(h_out.clone());
             }
             return Ok(h);
         }
 
-        // Fallback for hypothetical longer sequences (not used by Ming-0.5b).
+        // Fallback for hypothetical longer sequences. This path is not used by
+        // Ming-0.5b and intentionally allocates ordinary scratch; no KV cache.
         let mut h = BufRef::Owned(seq.clone());
         for b in blocks {
             let a = self.rms(&h, &b.n1, t);
-            let q = self.mrow(&b.q, &a, t)?;
-            let k = self.mrow(&b.k, &a, t)?;
-            let v = self.mrow(&b.v, &a, t)?;
-            if group == 0 {
-                self.ops.rope(&self.rope, &q, XHEADS, 1, 0, t);
-                self.ops.rope(&self.rope, &k, XHEADS, 1, 0, t);
-            } else {
-                let mut row = 0;
-                while row < t {
-                    self.ops.rope_rows(&self.rope, &q, XHEADS, 1, 0, group, row);
-                    self.ops.rope_rows(&self.rope, &k, XHEADS, 1, 0, group, row);
-                    row += group;
-                }
-            }
-            let kc = &self.kv_k;
-            let vc = &self.kv_v;
-            self.ops.kv_write(&k, kc, t, 0, 512, XHEADS);
-            self.ops.kv_write(&v, vc, t, 0, 512, XHEADS);
-            let mut ap = AttendParams::full(t, 64, XH, DIT_KV_CAP);
-            if group > 0 {
-                ap = ap.with_group(group);
-            }
-            let attn = self.ops.attend(&ap, &q, kc, vc, XHEADS);
-            let o = self.mrow(&b.o, &attn, t)?;
+            let qkv = self.mrow(&b.qkv, &a, t)?;
+            let hstride = XHEADS * 64;
+            let stride = 3 * hstride;
+            let mut attn = vec![0.0f32; t * hstride];
+            let cos = self.gpu.read_f32(&self.rope.cos, 512 * 32)?;
+            let sin = self.gpu.read_f32(&self.rope.sin, 512 * 32)?;
+            let qkv_host = self.gpu.read_f32(&qkv, t * stride)?;
+            let want = grouped_rope_attend_cpu(&qkv_host, &cos, &sin, t, group.max(2), XHEADS);
+            attn.copy_from_slice(&want);
+            let attn_buf = self.gpu.upload_f32(&attn, "x.attn.fallback");
+            let o = self.mrow(&b.o, &attn_buf, t)?;
             h = self.add(&h, &o, t * XH);
             let a2 = self.rms(&h, &b.n2, t);
             let fi = self.mrow(&b.ff_in, &a2, t)?;
@@ -328,6 +394,38 @@ impl DitEngine {
             h = self.add(&h, &fo, t * XH);
         }
         Ok(h)
+    }
+
+    /// Precompute the 10 timestep-MLP constants and their CFG-null sums on
+    /// the GPU, once after the bulk weight upload has closed.
+    pub fn precompute_constants(&mut self) -> Result<()> {
+        let (tv, _) = epss_steps();
+        let ce_n = self.mrow(&self.c_emb, &self.zero_c, 1)?;
+        let mut tm2_steps = Vec::with_capacity(STEPS);
+        let mut y_null_steps = Vec::with_capacity(STEPS);
+        for &tv_step in tv[..STEPS].iter() {
+            // Dedicated owned buffers: a cloned pooled BufRef would be
+            // recycled immediately and its contents overwritten by the next
+            // precompute dispatch.
+            let tm2 = self.gpu.storage((XH * 4) as u64, "dit.tm2_step");
+            let yn = self.gpu.storage((XH * 4) as u64, "dit.y_null_step");
+            let temb = self.gpu.upload_f32(&Self::timestep_embedding(tv_step), "temb");
+            let tm1 = self.mrow(&self.t_mlp1, &temb, 1)?;
+            let sil = self.silu_mul(&tm1, &self.ones_1024, XH);
+            self.ops.linear_into(&self.t_mlp2, &sil, &tm2, 1);
+            self.ops.add_into(&tm2, &ce_n, &yn, XH);
+            tm2_steps.push(tm2);
+            y_null_steps.push(yn);
+        }
+        self.gpu.flush_wait();
+        self.tm2_steps = Some(tm2_steps.try_into().expect("STEPS entries"));
+        self.y_null_steps = Some(y_null_steps.try_into().expect("STEPS entries"));
+        Ok(())
+    }
+
+    /// Upload the stochastic noise table for all 10 Euler steps.
+    pub fn write_sde(&self, sde: &[f32]) {
+        self.gpu.write_f32(&self.scratch.sde_all, sde);
     }
 
     /// Sinusoidal timestep embedding: 256 wide, scale 1000, half = 128,
@@ -343,6 +441,7 @@ impl DitEngine {
         temb
     }
 
+    #[allow(dead_code)] // retained host-side reference for parity diagnostics
     /// One DiT forward for a single (cond or null) branch, fully on the device.
     /// x/c/lh are device buffers ([64] / [896] / [64]); the result is [3, 64]
     /// with the prediction in row 2 -- callers read from offset 2 * ZC.
@@ -385,21 +484,14 @@ impl DitEngine {
     /// Aggregator: latent [64] -> projected llm cond [896].
     pub fn agg_forward(&self, latent: &[f32]) -> Result<Vec<f32>> {
         let xb = self.gpu.upload_f32(latent, "agg.latent");
-        let xn = self.mrow(&self.agg_x_emb, &xb, 1)?;
-        // seq [2, 1024] = [cls, x] -- only the first two rows are read
-        self.ops
-            .pack3_into(&self.agg_word, &xn, &xn, &self.scratch.seq, XH, 2);
-        let h = self.blocks_forward(&self.agg_blocks, &self.scratch.seq, 2, 0)?;
-        let fin = self.rms(&h, &self.agg_fin_norm, 2);
-        // project both rows on the device, then read back only the cls row
-        let out = self.mrow(&self.agg_fin_lin, &fin, 2)?;
-        self.gpu.read_f32_offset(&out, 896, 0)
+        self.agg_forward_dev(&xb, &self.scratch.agg_out)?;
+        self.gpu.read_f32(&self.scratch.agg_out, 896)
     }
 
     /// Stage-by-stage bisect variant of dit_forward (parity diagnostics).
     /// CFM Euler integration (epss timesteps + sway), replicating CFM.sample.
     /// With `trace` set, records the y vector fed to each euler fn call.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)] // retained host-side reference for parity diagnostics
     pub fn flow_sample_full(
         &self,
         z: &[f32],
@@ -411,15 +503,7 @@ impl DitEngine {
         temperature: f32,
     ) -> Result<Vec<f32>> {
         // epss timesteps for n=10, sway coef -1.0 (f32 math like torch)
-        let idx = [0usize, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32];
-        let dtv = 1.0f32 / 32.0;
-        let mut tv = [0f32; STEPS + 1];
-        for (i, &ix) in idx.iter().enumerate() {
-            tv[i] = dtv * ix as f32;
-        }
-        for v in tv.iter_mut() {
-            *v += -((std::f32::consts::PI / 2.0 * *v).cos() - 1.0 + *v);
-        }
+        let (tv, _) = epss_steps();
         // Everything below stays on the device: the Euler loop used to read
         // the prediction back to the host twice per step, and each readback
         // is a full device sync (~ms under WDDM), which is what made the port
@@ -456,6 +540,7 @@ impl DitEngine {
             k,
             off: 2 * ZC,
             off_null: 5 * ZC,
+            sde_off: 0,
             n: ZC,
         });
         }
@@ -469,11 +554,99 @@ impl DitEngine {
 }
 
 impl DitEngine {
+    /// Flow sampler on persistent device buffers. `z` supplies the static
+    /// conditioning, `hist` the history and `lat` is the evolving latent.
+    /// Every dispatch uses a cached bind group; there are no allocations or
+    /// readbacks in the ten-step loop.
+    #[allow(clippy::too_many_arguments)] // sampler parameters are orthogonal
+    pub fn flow_sample_dev(
+        &self,
+        z_buf: &Buffer,
+        hist_buf: &Buffer,
+        lat_buf: &Buffer,
+        cfg: f32,
+        sigma: f32,
+        temperature: f32,
+    ) -> Result<()> {
+        let (tv, dt) = epss_steps();
+        let tm2 = self.tm2_steps.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("DitEngine::precompute_constants must run before flow_sample_dev")
+        })?;
+        let yn = self.y_null_steps.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("DitEngine::precompute_constants must run before flow_sample_dev")
+        })?;
+        let s = &self.scratch;
+        self.ops
+            .linear_into_cached(&self.c_emb, z_buf, &s.ce_c, 1, S_Z, S_CE_C);
+        self.ops
+            .linear_into_cached(&self.x_emb, hist_buf, &s.xh, 1, S_HIST, S_XH);
+        for step in 0..STEPS {
+            let dt_v = dt[step];
+            let k = if temperature > 0.0 {
+                sigma * temperature.sqrt() * dt_v.abs().sqrt()
+            } else {
+                0.0
+            };
+            let sde_buf = if k != 0.0 { &s.sde_all } else { &s.sde_zero };
+            let sde_off = if k != 0.0 { step * ZC } else { 0 };
+            let key_yc = 0x1000 + step as u64;
+            let key_pack6 = 0x2000 + step as u64;
+            let key_cfm = 0x3000 + step as u64;
+            self.ops.add_into_cached(&tm2[step], &s.ce_c, &s.y_c, XH, key_yc);
+            self.ops
+                .linear_into_cached(&self.x_emb, lat_buf, &s.xn, 1, S_LAT, S_XN);
+            self.ops.pack6_into_cached(
+                &s.y_c, &s.xh, &s.xn, &yn[step], &s.seq, XH, key_pack6,
+            );
+            let h = self.blocks_forward(&self.blocks, &s.seq, 6, 3)?;
+            self.ops.rms_two_rows_into_cached(
+                &h, &self.fin_norm, &s.fin2, XH, 2, 5, KEY_FIN_RMS,
+            );
+            self.ops.linear_into_cached(
+                &self.fin_lin, &s.fin2, &s.pair2, 2, S_FIN2, S_PAIR2,
+            );
+            self.ops.cfm_step_cached(&crate::ops::CfmStep {
+                pred: &s.pair2,
+                null: &s.pair2,
+                sde: sde_buf,
+                y: lat_buf,
+                cfg,
+                dt: dt_v,
+                k,
+                off: 0,
+                off_null: ZC,
+                sde_off,
+                n: ZC,
+            }, key_cfm);
+            let _ = tv;
+        }
+        Ok(())
+    }
+
+    /// Aggregator forward fully on device, with the final projection written
+    /// directly into the LLM's persistent first-token buffer.
+    pub fn agg_forward_dev(&self, lat_buf: &Buffer, out_896: &Buffer) -> Result<()> {
+        let s = &self.scratch;
+        self.ops
+            .linear_into_cached(&self.agg_x_emb, lat_buf, &s.agg_xn, 1, S_LAT, S_AGG_XN);
+        self.ops.pack3_into_cached(
+            &self.agg_word, &s.agg_xn, &s.agg_xn, &s.seq, XH, 2, KEY_AGG_PACK,
+        );
+        let h = self.blocks_forward(&self.agg_blocks, &s.seq, 2, 0)?;
+        self.ops.rms_row_offset_into_cached(
+            &h, &self.agg_fin_norm, &s.agg_fin1, 1, XH, 0, KEY_AGG_RMS,
+        );
+        self.ops.linear_into_cached(
+            &self.agg_fin_lin, &s.agg_fin1, out_896, 1, S_AGG_FIN1, S_LLM_X0,
+        );
+        Ok(())
+    }
+
     /// CFM.sample including the stochastic term:
     ///   y += sigma * sqrt(temperature) * sqrt(|dt|) * sde_noise[step]
     /// The term is identically zero at temperature 0, which is why the M2
     /// goldens were reproducible with no RNG at all.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)] // retained host-side reference for parity diagnostics
     pub fn flow_sample_stoch(
         &self,
         z: &[f32],

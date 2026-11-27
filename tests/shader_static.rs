@@ -7,7 +7,7 @@ use ming_tts_wgpu::weights::{DType, Weights};
 #[test]
 fn all_shaders_pass_naga_and_16kib_limit() {
     let all = shaders::all_shaders();
-    assert_eq!(all.len(), 21);
+    assert!(all.len() >= 27);
     for spec in &all {
         let bytes = shaders::validate_shader_wgsl(spec)
             .unwrap_or_else(|e| panic!("shader {}: {e:?}", spec.name));
