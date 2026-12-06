@@ -123,11 +123,28 @@ const MAX_IN_FLIGHT: u32 = 4;
 /// stack up on a small card.
 const MAX_INFLIGHT_BYTES: u64 = 512 << 20;
 
-/// Every backend wgpu can drive a compute queue on. Vulkan is preferred on
-/// Windows/Linux (DX12 enumeration costs ~1s and Vulkan is the tested path on
-/// Pascal); Metal is what macOS exposes; GL is the last resort.
-fn backends() -> Backends {
-    Backends::VULKAN | Backends::METAL | Backends::DX12 | Backends::GL
+/// The native compute backends of this OS, best first. Vulkan is the tested
+/// path on Pascal and the fastest to enumerate; Metal is what macOS exposes.
+///
+/// `Gl` is deliberately absent. On Windows the GL backend is WGL: creating its
+/// `Instance` starts a hidden-window helper thread and loads `opengl32.dll` plus
+/// the vendor's *OpenGL* ICD (Intel's `igxelpgicd64.dll`, for example) even when
+/// nothing ever drives it. That load must not happen in a Vulkan run at all - an
+/// unused GL instance outlives the probe (the device keeps the whole
+/// `wgpu_core::Global`, and with it every initialized backend, alive for the
+/// process), and that OpenGL ICD then faults while unloading itself inside
+/// `LdrShutdownProcess`. GL is still offered, one tier down.
+pub fn primary_backends() -> Vec<wgpu::Backend> {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        vec![wgpu::Backend::Metal, wgpu::Backend::Vulkan]
+    } else {
+        vec![wgpu::Backend::Vulkan, wgpu::Backend::Metal]
+    }
+}
+
+/// The last-resort backend tier, probed only when the native tier found nothing.
+pub fn fallback_backends() -> Vec<wgpu::Backend> {
+    vec![wgpu::Backend::Gl]
 }
 
 #[cfg(target_os = "macos")]
@@ -160,6 +177,51 @@ fn backend_label(b: wgpu::Backend) -> &'static str {
         wgpu::Backend::Gl => "gl",
         _ => "other",
     }
+}
+
+/// One probing tier: the backends to try, in this order, each in its own
+/// single-backend `wgpu::Instance`. A tier is only reached when *every* backend
+/// of the tier above it exposed zero adapters.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BackendTier {
+    pub backends: Vec<wgpu::Backend>,
+}
+
+/// Which backends to initialize for `pref`, best tier first.
+///
+/// An explicit `vulkan` / `metal` / `dx12` / `gl` pins the plan to that one
+/// backend and nothing else is ever initialized. Everything else (`auto`,
+/// `cuda:0`, `igpu`, a name substring, `#N`) is unpinned: the OS's native
+/// compute backends first, `Gl` only if those expose no adapter at all. Pure, so
+/// the tiering is testable without a GPU.
+pub fn backend_plan(pref: Option<&DevicePref>) -> Vec<BackendTier> {
+    match pref {
+        Some(DevicePref::Backend(backend, _)) => vec![BackendTier {
+            backends: vec![*backend],
+        }],
+        Some(_) | None => vec![
+            BackendTier {
+                backends: primary_backends(),
+            },
+            BackendTier {
+                backends: fallback_backends(),
+            },
+        ],
+    }
+}
+
+/// Human-readable plan, e.g. `vulkan/metal, then gl`.
+fn plan_label(plan: &[BackendTier]) -> String {
+    plan.iter()
+        .map(|tier| {
+            tier.backends
+                .iter()
+                .map(|backend| backend_label(*backend))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect::<Vec<_>>()
+        .join(", then ")
 }
 
 /// Which class of adapter to run on. `--device` maps onto this: `cuda:0` is
@@ -266,10 +328,52 @@ impl DevicePref {
     }
 }
 
-fn instance() -> Instance {
+/// Enumerate one backend's adapters, in an `Instance` that initializes that
+/// backend and no other.
+///
+/// The instance is returned with its adapters because it has to outlive them
+/// (`Adapter` needs the driver context it was enumerated from). Handing it back
+/// instead of keeping it in a long-lived struct is what lets a losing backend be
+/// torn down before the next one is initialized.
+fn probe_backend(backend: wgpu::Backend) -> (Instance, Vec<wgpu::Adapter>) {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = backends();
-    Instance::new(desc)
+    let backends = Backends::from(backend);
+    desc.backends = backends;
+    let instance = Instance::new(desc);
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    (instance, adapters)
+}
+
+/// Walk the plan and return the first backend that exposes an adapter.
+///
+/// Tiers are all-or-nothing: the fallback tier is only initialized when the
+/// native tier reported no adapter at all. That is what keeps a `#N` index out
+/// of range, or a name substring that matches nothing, from silently taking the
+/// process through the GL backend - such a miss is reported against the native
+/// adapter list instead.
+fn probe_plan(plan: &[BackendTier]) -> Option<(Instance, Vec<wgpu::Adapter>)> {
+    for tier in plan {
+        for &backend in &tier.backends {
+            let (instance, adapters) = probe_backend(backend);
+            if !adapters.is_empty() {
+                return Some((instance, adapters));
+            }
+            // Nothing here: drop the instance (and its backend's driver state)
+            // before the next backend is initialized.
+            drop(instance);
+        }
+    }
+    None
+}
+
+/// No adapter was enumerated for any backend in the plan.
+fn no_probed_adapter(pref: &DevicePref, plan: &[BackendTier]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "no wgpu adapter found for {pref:?} (probed {}); use cuda:0 (discrete), \
+         igpu (integrated), cpu, vulkan[:N], metal[:N], gl[:N], #N or an \
+         adapter-name substring",
+        plan_label(plan)
+    )
 }
 
 fn adapter_info(adapter: &wgpu::Adapter) -> (wgpu::AdapterInfo, wgpu::Limits) {
@@ -294,9 +398,15 @@ fn available_adapters(adapters: &[wgpu::Adapter]) -> String {
         .join("\n")
 }
 
+/// Every adapter on this machine, in the order `#N` index them.
+///
+/// Probed exactly like [`Gpu::with_pref`] opens one: native compute backends
+/// first, `Gl` only when they expose nothing at all.
 pub fn list_adapters() -> Vec<String> {
-    let inst = instance();
-    let adapters = pollster::block_on(inst.enumerate_adapters(backends()));
+    let plan = backend_plan(None);
+    let Some((_probe, adapters)) = probe_plan(&plan) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for (idx, adapter) in adapters.iter().enumerate() {
         let (info, limits) = adapter_info(adapter);
@@ -392,8 +502,14 @@ fn bucket_for(size: u64) -> u64 {
 
 impl Gpu {
     pub fn with_pref(pref: DevicePref) -> Result<Self> {
-        let inst = instance();
-        let adapters = pollster::block_on(inst.enumerate_adapters(backends()));
+        // One backend per `wgpu::Instance`, and only the backends the plan
+        // needs: a losing backend's instance - and the driver it loaded - is
+        // dropped while probing, so the device below is the only thing that
+        // keeps a backend alive. `_probe` is that winning instance; the
+        // `Device` shares its `wgpu_core::Global`, so it stays loaded for as
+        // long as the device does and no further.
+        let plan = backend_plan(Some(&pref));
+        let (_probe, adapters) = probe_plan(&plan).ok_or_else(|| no_probed_adapter(&pref, &plan))?;
         let picked = match &pref {
             DevicePref::Index(i) => adapters
                 .get(*i)
@@ -1102,4 +1218,108 @@ impl Drop for BulkGuard {
 pub(crate) fn bulk_guard(gpu: &Gpu) -> BulkGuard {
     gpu.begin_bulk_upload();
     BulkGuard(gpu.clone())
+}
+
+#[cfg(test)]
+mod backend_plan_tests {
+    use super::*;
+
+    /// The plan as `[backends per tier]`, for readable assertions.
+    fn tiers(plan: &[BackendTier]) -> Vec<Vec<wgpu::Backend>> {
+        plan.iter().map(|tier| tier.backends.clone()).collect()
+    }
+
+    #[test]
+    fn explicit_backend_plans_init_that_backend_alone() {
+        for (spec, api) in [
+            ("vulkan", wgpu::Backend::Vulkan),
+            ("vulkan:1", wgpu::Backend::Vulkan),
+            ("metal", wgpu::Backend::Metal),
+            ("metal:0", wgpu::Backend::Metal),
+            ("dx12", wgpu::Backend::Dx12),
+            ("gl", wgpu::Backend::Gl),
+            ("gles:2", wgpu::Backend::Gl),
+        ] {
+            let pref = DevicePref::parse(spec).unwrap();
+            assert!(
+                matches!(pref, DevicePref::Backend(..)),
+                "{spec}: {pref:?}"
+            );
+            let plan = backend_plan(Some(&pref));
+            assert_eq!(tiers(&plan), vec![vec![api]], "{spec}: {plan:?}");
+        }
+    }
+
+    #[test]
+    fn unpinned_prefs_put_the_native_tier_before_gl() {
+        let default = backend_plan(None);
+        assert_eq!(
+            tiers(&default),
+            vec![primary_backends(), vec![wgpu::Backend::Gl]],
+            "auto / cuda / igpu / #N / name must try native backends first, GL last"
+        );
+        // Every unpinned spelling resolves to the same plan: only an explicit
+        // backend pins one.
+        for spec in ["auto", "cpu", "igpu", "d", "cuda:0", "#2", "p104"] {
+            let pref = DevicePref::parse(spec).unwrap();
+            assert_eq!(backend_plan(Some(&pref)), default, "{spec}");
+        }
+        assert_eq!(backend_plan(Some(&DevicePref::Auto)), default);
+    }
+
+    #[test]
+    fn native_tier_is_os_ordered_and_excludes_gl() {
+        let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+        let expected = if apple {
+            vec![wgpu::Backend::Metal, wgpu::Backend::Vulkan]
+        } else {
+            vec![wgpu::Backend::Vulkan, wgpu::Backend::Metal]
+        };
+        assert_eq!(primary_backends(), expected);
+        assert!(!primary_backends().contains(&wgpu::Backend::Gl));
+        // Tier order has to agree with the `--device` ranking, or the adapter
+        // `auto` picks would not be `#0`. (iOS takes the non-Apple
+        // `backend_rank` arm, which is the one order this check would flag.)
+        if !cfg!(target_os = "ios") {
+            let ranks: Vec<u8> = primary_backends()
+                .iter()
+                .map(|backend| backend_rank(*backend))
+                .collect();
+            assert!(ranks.windows(2).all(|pair| pair[0] <= pair[1]), "{ranks:?}");
+        }
+        assert!(backend_rank(primary_backends()[0]) < backend_rank(wgpu::Backend::Gl));
+    }
+
+    #[test]
+    fn gl_is_a_lower_tier_than_every_native_backend() {
+        assert_eq!(fallback_backends(), vec![wgpu::Backend::Gl]);
+        let plan = backend_plan(None);
+        assert_eq!(plan.len(), 2, "native tier + fallback tier: {plan:?}");
+        assert_eq!(plan[1].backends, vec![wgpu::Backend::Gl]);
+        // GL is not a member of the tier probed first, so a native adapter always
+        // wins: the fallback tier is only reached when the native tier is empty.
+        assert!(plan[0]
+            .backends
+            .iter()
+            .all(|backend| *backend != wgpu::Backend::Gl));
+    }
+
+    #[test]
+    fn no_backend_is_probed_twice() {
+        let explicit_gl = DevicePref::parse("gl").unwrap();
+        for plan in [
+            backend_plan(None),
+            backend_plan(Some(&DevicePref::Auto)),
+            backend_plan(Some(&explicit_gl)),
+        ] {
+            let mut seen: Vec<wgpu::Backend> = Vec::new();
+            for tier in &plan {
+                assert!(!tier.backends.is_empty(), "empty tier probes nothing");
+                for backend in &tier.backends {
+                    assert!(!seen.contains(backend), "{backend:?} probed twice");
+                    seen.push(*backend);
+                }
+            }
+        }
+    }
 }
