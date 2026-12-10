@@ -285,11 +285,14 @@ impl DitEngine {
         // 0.406 s (ff_out), norm+FF+GELU 0.474 s. Per weight byte that is
         // 64-70 GB/s for the two norm+GEMV kernels and 80-81 GB/s for the
         // plain GEMV+residual ones, against this GPU's ~90 GB/s GEMV ceiling.
-        // Two tile A/Bs on the norm kernels were neutral or worse: a 256-thread
-        // workgroup (64 rows per RMS norm instead of 32) left `dit` at 1.44 s,
-        // and four unrolled granules instead of two made it 1.47 s. The gap is
-        // the norm kernel's extra loads and multiplies, not norm amortisation
-        // or memory-level parallelism, so it stays as is.
+        // Three workgroup A/Bs on the norm kernels: a 256-thread workgroup
+        // (64 rows per RMS norm instead of 32) left `dit` at 1.44 s, four
+        // unrolled granules made it 1.47 s, and a 64-thread workgroup (16 rows)
+        // made it 1.49-1.52 s *and moved the PCM* (c5811b3a against 798e3e71):
+        // the norm's 64-lane reduction tree is part of the output, so the
+        // 128-thread form is both the fastest and the only order-preserving
+        // one. The 64-70 GB/s gap to the plain GEMV+residual kernels (80-81)
+        // is the norm kernel's extra loads and multiplies, not a tuning knob.
         // Five cached dispatches per block for every production DiT/Agg call:
         // norm+QKV, grouped RoPE+Attend, GEMV+residual, norm+FF+GELU,
         // GEMV+residual. `group == 0` is the aggregator's single group of 2.
