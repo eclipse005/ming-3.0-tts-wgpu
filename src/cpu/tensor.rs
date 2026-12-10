@@ -16,9 +16,13 @@ pub const RMS_EPS: f32 = 1e-6;
 /// KV slots of the DiT attention caches (also the stride of their layout).
 pub(super) const DIT_ROPE_CAP: usize = 512;
 
-/// Row-major `[rows, cols]` f32 matrix (a widened bf16 weight).
+/// Row-major `[rows, cols]` matrix kept in bf16 bit patterns.
+///
+/// The checkpoint is bf16; widening at use (`(bits as u32) << 16`, exact) halves
+/// the bytes streamed per token and the resident size, and every product is the
+/// same f32 the widened-at-load form produced.
 pub struct Mat {
-    pub data: Vec<f32>,
+    pub data: Vec<u16>,
     pub rows: usize,
     pub cols: usize,
 }
@@ -30,7 +34,7 @@ impl Mat {
             bail!("{name}: expected 2-D, got {:?}", t.shape);
         }
         let (rows, cols) = (t.shape[0], t.shape[1]);
-        let data = t.to_f32()?;
+        let data = t.to_bf16_bits()?;
         if data.len() != rows * cols {
             bail!("{name}: {} values for {rows}x{cols}", data.len());
         }
@@ -69,22 +73,27 @@ impl Mat {
     }
 }
 
+#[inline(always)]
+pub(super) fn widen(x: u16) -> f32 {
+    f32::from_bits((x as u32) << 16)
+}
+
 #[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+fn dot(a: &[u16], b: &[f32]) -> f32 {
     // 4-way accumulators then a tree sum: same shape as the GPU kernels (which
     // reduce 8 lanes in a tree), and enough ILP to keep a core busy.
     let quads = a.len() / 4;
     let mut acc = [0.0f32; 4];
     for q in 0..quads {
         let k = q * 4;
-        acc[0] += a[k] * b[k];
-        acc[1] += a[k + 1] * b[k + 1];
-        acc[2] += a[k + 2] * b[k + 2];
-        acc[3] += a[k + 3] * b[k + 3];
+        acc[0] += widen(a[k]) * b[k];
+        acc[1] += widen(a[k + 1]) * b[k + 1];
+        acc[2] += widen(a[k + 2]) * b[k + 2];
+        acc[3] += widen(a[k + 3]) * b[k + 3];
     }
     let mut s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
     for k in quads * 4..a.len() {
-        s += a[k] * b[k];
+        s += widen(a[k]) * b[k];
     }
     s
 }
@@ -95,7 +104,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// against every token, which is what keeps the traffic at one pass over the
 /// checkpoint (the naive `for t { dot(all rows) }` version re-reads it m times).
 /// Results are accumulated row-major by output row, then transposed into out.
-fn gemm_row_major(out: &mut [f32], a: &[f32], b: &[f32], m: usize, n: usize, k: usize) {
+fn gemm_row_major(out: &mut [f32], a: &[f32], b: &[u16], m: usize, n: usize, k: usize) {
     if m == 0 || n == 0 || k == 0 {
         return;
     }

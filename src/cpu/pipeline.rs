@@ -47,8 +47,10 @@ impl Backend for CpuPipeline {
             if id >= self.embed.rows {
                 bail!("token id {id} >= vocab {}", self.embed.rows);
             }
-            out[i * dim..(i + 1) * dim]
-                .copy_from_slice(&self.embed.data[id * dim..(id + 1) * dim]);
+            let row = &self.embed.data[id * dim..(id + 1) * dim];
+            for (slot, &bits) in out[i * dim..(i + 1) * dim].iter_mut().zip(row) {
+                *slot = crate::cpu::tensor::widen(bits);
+            }
         }
         Ok(out)
     }

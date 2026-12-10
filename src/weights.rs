@@ -67,6 +67,22 @@ impl<'a> TensorView<'a> {
         }
     }
 
+    /// Raw bf16 bit patterns, for a backend that widens at use instead of at
+    /// load. Widening `(bits as u32) << 16` is exact, so this is the same value
+    /// `to_f32` yields — it just keeps the weight at two bytes in memory.
+    pub fn to_bf16_bits(&self) -> Result<Vec<u16>> {
+        if self.dtype != DType::Bf16 {
+            bail!("bf16 bits requested for {:?}", self.dtype);
+        }
+        Ok(self
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect())
+    }
+
     pub fn bf16_iter(&self) -> impl Iterator<Item = f32> + '_ {
         self.data.as_chunks::<2>().0.iter().map(|c| {
             let bits = (c[0] as u32) | ((c[1] as u32) << 8);
