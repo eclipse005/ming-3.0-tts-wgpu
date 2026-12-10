@@ -2,7 +2,7 @@
 
 **Ming-3.0-tts speech synthesis in Rust with wgpu.**
 
-[![Build](https://img.shields.io/github/actions/workflow/status/eclipse005/ming-3.0-tts-wgpu/build.yml?branch=main&style=flat-square&label=build)](https://github.com/eclipse005/ming-3.0-tts-wgpu/actions/workflows/build.yml) [![GitHub stars](https://img.shields.io/github/stars/eclipse005/ming-3.0-tts-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/ming-3.0-tts-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/ming-3.0-tts-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/ming-3.0-tts-wgpu/network/members) [![License](https://img.shields.io/github/license/eclipse005/ming-3.0-tts-wgpu?style=flat-square&color=16a34a)](LICENSE) [![Rust](https://img.shields.io/badge/Rust-2021-CE422B?style=flat-square&logo=rust&logoColor=white)](#install) [![wgpu](https://img.shields.io/badge/wgpu-30-0F7B6C?style=flat-square)](https://github.com/gfx-rs/wgpu)
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/ming-3.0-tts-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/ming-3.0-tts-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/ming-3.0-tts-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/ming-3.0-tts-wgpu/network/members) [![Build](https://img.shields.io/github/actions/workflow/status/eclipse005/ming-3.0-tts-wgpu/build.yml?branch=main&style=flat-square&label=build)](https://github.com/eclipse005/ming-3.0-tts-wgpu/actions/workflows/build.yml) [![License](https://img.shields.io/github/license/eclipse005/ming-3.0-tts-wgpu?style=flat-square&color=16a34a)](LICENSE)
 
 [![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square)]( #install ) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#install) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#install)
 
@@ -60,7 +60,7 @@ Weights are **not** included in this repository. Download the 0.5b checkpoint
 The directory must contain `model.safetensors`, `tokenizer.json`,
 `config.json`, `campplus.onnx` and the `audio/` tensors used by the tokenizer.
 
-### Quick start
+### Quick Start
 
 ```bash
 ming-tts-wgpu synth \
@@ -116,19 +116,7 @@ ming-tts-wgpu worker --model_path ./Ming-3.0-tts-0.5b --device cuda:0 <<'EOF'
 EOF
 ```
 
-Every key of `synth::Args` is accepted in snake_case (same spelling as the CLI
-flags); `model_path` and `device` always come from the worker's own command
-line, so a request can never retarget the loaded engine. Responses are single
-lines prefixed with `@@MING@@`, interleaved with the inference log on stdout:
-
-```text
-@@MING@@{"event":"ready","pid":4711,"model_path":"./Ming-3.0-tts-0.5b","device":"cuda:0"}
-@@MING@@{"id":"1","ok":true,"output":"./one.wav","elapsed_ms":1320}
-```
-
-`{"cmd":"ping"}` answers `{"event":"pong"}`, `{"cmd":"shutdown"}` ends the loop.
-A rejected request answers `ok:false` with the error text and leaves the
-session alive, so a bad line costs one utterance, not the model load.
+Every key of `synth::Args` is accepted in snake_case (the same spelling as the CLI flags); `model_path` and `device` always come from the worker's own command line. Responses are single lines prefixed with `@@MING@@`. `{"cmd":"ping"}` answers `{"event":"pong"}`, `{"cmd":"shutdown"}` ends the loop, and a rejected request answers `ok:false` without ending the session.
 
 ### Library
 
@@ -153,79 +141,6 @@ engine.synthesize(&args, &plan)?;
 `Engine` holds `Rc` internally and is therefore **not `Send`**: keep it on the
 thread that created it and drive it through a channel.
 
-### How close is it to the reference?
-
-Every stage is compared against goldens dumped from the Python implementation:
-
-| Stage | Measure | Result |
-|---|---|---|
-| LLM prefill + 40 decode steps | hidden-state rel_l2 | 8.1e-7, same stop step |
-| DiT single forward | rel_l2 | 1.6e-7 |
-| VAE encoder | mean / std / latent | 1.4e-6 / 6e-8 abs / 1.4e-6 |
-| VAE decoder + iSTFT | waveform | 1.9e-6, sample-exact length |
-| RNG (`torch.randn` clone) | 28160 values | max error 1.4e-6 |
-
-The 36-case `params_test` suite from upstream reproduces **matching durations on
-35 of 36 cases** and a median log-mel correlation of 1.00000; 26 cases are
-sample-level close, the rest drift in the late phase. Decoding is chaotic —
-a 1e-7 perturbation grows about 1e5× over 40 steps — so one Korean case ends one
-latent later than the reference. That is measured behaviour, not a bug.
-
-The same comparison was repeated on the 24 requests of the model's public demo
-page (voice design, director mode, paralinguistic tags, seven languages × two
-built-in voices, two dialects): **24/24 durations** agree within 10 ms, 17
-correlate above 0.995 and 13 differ by less than 0.02 peak. The other seven fork
-after about 1e-4 of latent drift accumulates, which is the chaos above — the
-reference disagrees with *itself* across devices far more: same seed, same text,
-CPU versus CUDA gives different lengths and a waveform correlation of 0.07.
-
-One real bug surfaced during that run and is fixed: text normalisation rewrote
-inline tags (`[Laughter]` came out as `，Laughter，`), so the model pronounced the
-tag instead of laughing. `prepare_text` now routes the FST chain around tags, and
-the tag cards match the reference sample for sample.
-
-Speech rate on a Tesla P104 (3.2 s of audio, decode only): **RTF ≈ 0.60**,
-against 0.78 for the Python/CUDA-graph build on the same text. The card's power
-state alone changes the same command by up to 2.3×, so treat any single number
-as a same-window comparison.
-
-### Tests
-
-```bash
-cargo test --release         # three smoke tests, no assets needed
-```
-
-* `wav_roundtrip` — write a waveform, read it back, compare samples
-* `text_front_end` — splitting and the reference's normalisation chain over the
-  shipped `tn_data/` automata (digits, money, dates must come out as spoken Chinese)
-* `synthesize_short_utterance` — one end-to-end utterance. It runs when a
-  checkpoint is reachable; point `MING_MODEL` at the downloaded directory (the
-  default is `../Ming-3.0-tts-0.5b`), otherwise it prints `[skip]`.
-
-The numerical comparison behind the table above was done against goldens dumped
-from the Python reference, and that harness drove the port rather than the
-runtime. It is gone with the tuning work: what a clean checkout carries is the
-smoke suite above, the shipped `tn_data/`, and the measured numbers.
-
-### Layout
-
-```
-src/
-  main.rs, worker.rs         binary: `synth` (one utterance) and `worker` (JSON lines)
-  lib.rs                     library surface: synth::Engine, tasks, worker
-  synth.rs                   flags -> task -> text fragments -> backend
-  backend.rs                 the fragment loop shared by every backend
-  pipeline.rs                wgpu backend: decode loop, sampler noise
-  cpu/                       hand-written CPU backend (LLM, DiT, VAE, GEMM)
-  ops.rs, nn.rs, gpu.rs      device primitives, uniform arena, submission batching
-  shaders/                   WGSL by family: gemv, gemv_t1, gemv_t6, prefill, attention, elementwise
-  qwen_lm.rs, dit.rs         Qwen2.5-0.5B decoder, DiT + flow matching
-  vae.rs, vae_dec.rs, istft.rs   audio tokenizer (encoder, decoder, iSTFT)
-  text.rs, tn/, tok.rs       text frontend: splitting, normalisation, tokenizer
-  audio.rs, spk.rs           WAV I/O + resampling, CAMPlus speaker encoder
-  weights.rs, pt.rs, golden.rs   safetensors, torch `.pt`, `.npy` readers
-```
-
 ### Why wgpu?
 
 Instead of depending on CUDA or another vendor-specific runtime, this port uses
@@ -240,7 +155,7 @@ DX12 is compiled out on purpose: wgpu 30's default `dx12` backend pulls
 pins `windows 0.61`. Add the feature back if your host needs it; inference is
 identical.
 
-### Project status
+### Project Status
 
 The port is functionally complete against `infer.py`: same flags, all task modes,
 fragmentation, cloning, zero-speaker, STYLE re-conditioning, text
