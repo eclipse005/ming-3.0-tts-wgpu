@@ -269,6 +269,14 @@ impl DitEngine {
         t: usize,
         group: usize,
     ) -> Result<BufRef> {
+        // A fused norm+QKV+attention kernel (one 128-thread workgroup per head,
+        // Q/K/V for all six tokens from the shared bf16 weights, then the
+        // RoPE+softmax+AV with the original 8-lane and 32-lane reductions) was
+        // implemented and measured on an M4: bit-identical PCM, `dit` 1.2755 s
+        // against 1.2617 s (median of five each), i.e. slightly slower. The
+        // block streams ~206 MB of weights per step at 70-92 GB/s against this
+        // GPU's ~90 GB/s GEMV ceiling, so merging dispatches cannot help; it
+        // was reverted rather than kept as dead weight.
         // Five cached dispatches per block for every production DiT/Agg call:
         // norm+QKV, grouped RoPE+Attend, GEMV+residual, norm+FF+GELU,
         // GEMV+residual. `group == 0` is the aggregator's single group of 2.
