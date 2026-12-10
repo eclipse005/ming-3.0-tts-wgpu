@@ -272,6 +272,9 @@ impl DitEngine {
         // Five cached dispatches per block for every production DiT/Agg call:
         // norm+QKV, grouped RoPE+Attend, GEMV+residual, norm+FF+GELU,
         // GEMV+residual. `group == 0` is the aggregator's single group of 2.
+        if std::env::var_os("MING_PROFILE").is_some() {
+            eprintln!("  blocks_forward t={t} group={group}");
+        }
         if (t == 6 && group == 3) || (t == 2 && (group == 0 || group == 2)) {
             let s = &self.scratch;
             let g = if group == 0 { 2 } else { group };
