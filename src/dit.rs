@@ -277,6 +277,19 @@ impl DitEngine {
         // block streams ~206 MB of weights per step at 70-92 GB/s against this
         // GPU's ~90 GB/s GEMV ceiling, so merging dispatches cannot help; it
         // was reverted rather than kept as dead weight.
+        //
+        // Per-dispatch split, measured by replaying one dispatch at a time
+        // (identical inputs and outputs, so the PCM stays bit-identical) and
+        // taking the `dit` delta over the 490 calls of one utterance:
+        // norm+QKV 0.383 s, attend 0.04 s, GEMV+residual 0.103 s (o) and
+        // 0.406 s (ff_out), norm+FF+GELU 0.474 s. Per weight byte that is
+        // 64-70 GB/s for the two norm+GEMV kernels and 80-81 GB/s for the
+        // plain GEMV+residual ones, against this GPU's ~90 GB/s GEMV ceiling.
+        // Two tile A/Bs on the norm kernels were neutral or worse: a 256-thread
+        // workgroup (64 rows per RMS norm instead of 32) left `dit` at 1.44 s,
+        // and four unrolled granules instead of two made it 1.47 s. The gap is
+        // the norm kernel's extra loads and multiplies, not norm amortisation
+        // or memory-level parallelism, so it stays as is.
         // Five cached dispatches per block for every production DiT/Agg call:
         // norm+QKV, grouped RoPE+Attend, GEMV+residual, norm+FF+GELU,
         // GEMV+residual. `group == 0` is the aggregator's single group of 2.
