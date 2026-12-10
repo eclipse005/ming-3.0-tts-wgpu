@@ -327,9 +327,18 @@ impl Pipeline {
             );
         }
         if std::env::var("MING_PROFILE").is_ok() {
+            let (enc_ms, enc_ops, pass_ms, passes) = crate::gpu::host_stats();
+            let per = if enc_ops > 0 {
+                enc_ms * 1e3 / enc_ops as f64
+            } else {
+                0.0
+            };
             println!(
                 "    profile: prefill {:?} (t={}) | dit {:?} | llm+agg {:?}",
                 prefill, t, dit_time, llm_time
+            );
+            println!(
+                "    host: encode {enc_ms:.1} ms in {enc_ops} dispatches ({per:.2} us each) | pass recording {pass_ms:.1} ms in {passes} batches"
             );
         }
         Ok(LoopTrace { latents, stopped_at })

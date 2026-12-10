@@ -7,6 +7,41 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use wgpu::{Backends, Buffer, BufferUsages, Device, Instance, Queue};
 
+/// Host time spent recording one dispatch (`nn::record`: bind group + enqueue)
+/// and replaying the pending batch into a single compute pass. `MING_PROFILE`
+/// is the only consumer, so an ordinary run pays one atomic load per dispatch.
+pub static HOST_ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HOST_ENCODE_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HOST_PASS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HOST_PASS_OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn host_timing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MING_PROFILE").is_some())
+}
+
+pub fn add_encode(elapsed: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    HOST_ENCODE_NS.fetch_add(elapsed.as_nanos() as u64, Relaxed);
+    HOST_ENCODE_OPS.fetch_add(1, Relaxed);
+}
+
+pub fn add_pass(elapsed: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    HOST_PASS_NS.fetch_add(elapsed.as_nanos() as u64, Relaxed);
+    HOST_PASS_OPS.fetch_add(1, Relaxed);
+}
+
+/// `(encode_ms, ops, pass_ms, passes)` since the last call, then reset.
+pub fn host_stats() -> (f64, u64, f64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = HOST_ENCODE_NS.swap(0, Relaxed);
+    let ops = HOST_ENCODE_OPS.swap(0, Relaxed);
+    let pns = HOST_PASS_NS.swap(0, Relaxed);
+    let pops = HOST_PASS_OPS.swap(0, Relaxed);
+    (ns as f64 / 1e6, ops, pns as f64 / 1e6, pops)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubgroupTier {
     Warp32,
@@ -1073,6 +1108,7 @@ impl Gpu {
         if dq.is_empty() {
             return false;
         }
+        let pass_started = host_timing_on().then(std::time::Instant::now);
         let mut enc = self.device.create_command_encoder(
             &wgpu::CommandEncoderDescriptor { label: Some("batch") },
         );
@@ -1089,6 +1125,9 @@ impl Gpu {
         }
         dq.clear();
         self.queue.submit(Some(enc.finish()));
+        if let Some(started) = pass_started {
+            add_pass(started.elapsed());
+        }
         self.state.submit_count.set(self.state.submit_count.get() + 1);
         self.state.pending_count.set(0);
         // A small batch flushed by an early readback is still the cold first
@@ -1108,6 +1147,7 @@ impl Gpu {
         wgs_x: u32,
         wgs_y: u32,
     ) {
+        let started = host_timing_on().then(std::time::Instant::now);
         self.state.dispatch_count.set(self.state.dispatch_count.get() + 1);
         {
             let mut dq = self.state.dispatches.borrow_mut();
@@ -1121,6 +1161,9 @@ impl Gpu {
         }
         let n = self.state.pending_count.get() + 1;
         self.state.pending_count.set(n);
+        if let Some(started) = started {
+            add_encode(started.elapsed());
+        }
         if !self.state.primed.get() {
             if n >= FIRST_SUBMIT_MAX {
                 self.state.primed.set(true);
