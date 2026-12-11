@@ -305,6 +305,13 @@ impl DitEngine {
         // and slower: 1.497 s against 1.470 s (median of five interleaved
         // pairs), because six `sq` registers stay live across the GEMV and
         // cost more than the prologue barriers they hide.
+        // A 128-thread / 32-row tile of the plain GEMV+residual kernels (same
+        // per-row arithmetic and 8-lane reduction, just twice the lane groups)
+        // was built and measured next: PCM stays 798e3e71, but it is neutral
+        // to slightly slower -- 1.4406 s against 1.4388 s median over twelve
+        // interleaved pairs, winning 5/12 -- so the 64-thread / 16-row form
+        // stays. The plain GEMV is already at 80-81 GB/s of the ~90 GB/s GEMV
+        // ceiling; the 32-row group only changes launch geometry.
         // Five cached dispatches per block for every production DiT/Agg call:
         // norm+QKV, grouped RoPE+Attend, GEMV+residual, norm+FF+GELU,
         // GEMV+residual. `group == 0` is the aggregator's single group of 2.
