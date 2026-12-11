@@ -300,6 +300,11 @@ impl DitEngine {
         // 1.464-1.482 s over five interleaved pairs -- because the two extra
         // latency-bound single-workgroup dispatches per block cost more than
         // the norm loop they remove. The fused form stays.
+        // Keeping the norm accumulation before the GEMV but deferring its
+        // reduction and barriers until after the weight loop is bit-exact too,
+        // and slower: 1.497 s against 1.470 s (median of five interleaved
+        // pairs), because six `sq` registers stay live across the GEMV and
+        // cost more than the prologue barriers they hide.
         // Five cached dispatches per block for every production DiT/Agg call:
         // norm+QKV, grouped RoPE+Attend, GEMV+residual, norm+FF+GELU,
         // GEMV+residual. `group == 0` is the aggregator's single group of 2.
