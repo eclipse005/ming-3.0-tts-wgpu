@@ -293,6 +293,13 @@ impl DitEngine {
         // 128-thread form is both the fastest and the only order-preserving
         // one. The 64-70 GB/s gap to the plain GEMV+residual kernels (80-81)
         // is the norm kernel's extra loads and multiplies, not a tuning knob.
+        // Splitting the norm out was implemented too: one 128-thread workgroup
+        // writes the per-token `inv_rms`, then a GEMV variant reads it instead
+        // of repeating the loop in every 32-row group. It is bit-exact
+        // (`798e3e71`) but consistently ~1% slower -- 1.485-1.495 s against
+        // 1.464-1.482 s over five interleaved pairs -- because the two extra
+        // latency-bound single-workgroup dispatches per block cost more than
+        // the norm loop they remove. The fused form stays.
         // Five cached dispatches per block for every production DiT/Agg call:
         // norm+QKV, grouped RoPE+Attend, GEMV+residual, norm+FF+GELU,
         // GEMV+residual. `group == 0` is the aggregator's single group of 2.
