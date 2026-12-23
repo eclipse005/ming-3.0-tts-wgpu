@@ -146,6 +146,16 @@ impl Engine {
     }
 
     pub fn synthesize(&mut self, a: &Args, p: &Plan) -> Result<()> {
+        self.synthesize_with_speaker(a, p, None)?;
+        Ok(())
+    }
+
+    pub fn synthesize_with_speaker(
+        &mut self,
+        a: &Args,
+        p: &Plan,
+        spk_emb: Option<&[f32]>,
+    ) -> Result<bool> {
         let mut rng = noise_source(a)?;
         let job = backend::Job {
             model_dir: &self.model_dir,
@@ -155,7 +165,7 @@ impl Engine {
             fragments: &p.fragments,
             reference_first_fragment: p.reference_first_fragment,
         };
-        backend::synthesize(&job, self.be.as_mut(), rng.as_mut())
+        backend::synthesize_with_speaker(&job, self.be.as_mut(), rng.as_mut(), spk_emb)
     }
 }
 

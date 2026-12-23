@@ -10,19 +10,20 @@
 //!
 //! so this module contains both halves: a bit-faithful port of
 //! torchaudio.compliance.kaldi.fbank (16 kHz, 80 mel bins, povey window,
-//! DC removal, 0.97 pre-emphasis, 512-point FFT, log mel energies) and the
-//! ONNX Runtime call. The intermediate stages are validated against goldens
-//! dumped from Python, so a break points at the stage that moved instead of
-//! only at the 192-dim output.
-//!
-//! The ONNX Runtime shared library is not vendored: `ort` is built with
-//! `load-dynamic` and the DLL is located at run time (see
-//! `resolve_onnxruntime_dylib`). Set `ORT_DYLIB_PATH` to override.
+//! DC removal, 0.97 pre-emphasis, 512-point FFT, log mel energies) and a
+//! pure-Rust CAMPlus inference engine (`camp`) that reads the official
+//! `campplus.onnx` weights directly. No external inference runtime is needed;
+//! the intermediate fbank stages are validated against goldens dumped from
+//! Python, so a break points at the stage that moved instead of only at the
+//! 192-dim output.
 
 // Parts of this module are exercised only by the parity tests (they read
 // goldens) or kept as public API; the release binary does not call them.
 
-use anyhow::{bail, Context, Result};
+mod camp;
+mod onnx;
+
+use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -243,80 +244,22 @@ pub fn campplus_features(wav_16k: &[f32]) -> Vec<f32> {
     features
 }
 
-// --- ONNX Runtime -------------------------------------------------------
+// --- pure-Rust CAMPlus --------------------------------------------------
 //
-// `ort` is built with `load-dynamic`, so nothing is downloaded or linked at
-// build time and the runtime is loaded from a shared library at run time.
+// The ONNX graph is parsed once per model path and cached; inference runs on
+// the host (rayon) and needs no external runtime and no extra wgpu device.
 
-static ENVIRONMENT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-#[allow(clippy::type_complexity)]
-static SESSIONS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<ort::session::Session>>>>> =
-    OnceLock::new();
+static MODELS: OnceLock<Mutex<HashMap<PathBuf, Arc<camp::CampPlus>>>> = OnceLock::new();
 
-/// Candidate locations of `onnxruntime.dll`, most explicit first.
-pub fn resolve_onnxruntime_dylib() -> Result<PathBuf> {
-    let mut tried: Vec<String> = Vec::new();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(path) = std::env::var("ORT_DYLIB_PATH") {
-        candidates.push(PathBuf::from(path));
-    }
-    if let Ok(dir) = std::env::var("MING_ONNXRUNTIME_DIR") {
-        candidates.push(PathBuf::from(dir).join("onnxruntime.dll"));
-    }
-    // A DLL sitting next to the binary, then the usual conda/pip layouts on
-    // this development box.
-    candidates.push(PathBuf::from("onnxruntime.dll"));
-    for python in [
-        "C:/Users/ADMIN/miniconda3/envs/videolingo/Lib/site-packages/onnxruntime/capi/onnxruntime.dll",
-        "C:/Users/ADMIN/miniconda3/Lib/site-packages/onnxruntime/capi/onnxruntime.dll",
-    ] {
-        candidates.push(PathBuf::from(python));
-    }
-    for candidate in candidates {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        tried.push(candidate.display().to_string());
-    }
-    bail!(
-        "onnxruntime shared library not found (set ORT_DYLIB_PATH or \
-         MING_ONNXRUNTIME_DIR); tried: {}",
-        tried.join(", ")
-    )
-}
-
-fn environment() -> Result<&'static PathBuf> {
-    let result = ENVIRONMENT.get_or_init(|| {
-        let dylib = resolve_onnxruntime_dylib().map_err(|e| format!("{e}"))?;
-        let committed = ort::init_from(&dylib)
-            .map_err(|e| format!("load onnxruntime from {}: {e:?}", dylib.display()))?
-            .commit();
-        if !committed {
-            return Err("ONNX Runtime environment was already initialised".to_string());
-        }
-        Ok(dylib)
-    });
-    match result {
-        Ok(path) => Ok(path),
-        Err(message) => bail!("{message}"),
-    }
-}
-
-/// Default `campplus.onnx`: `MING_CAMPPLUS_ONNX`, else the sibling checkpoint.
-fn session_for(model: &Path) -> Result<Arc<Mutex<ort::session::Session>>> {
-    environment()?;
-    let cache = SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().expect("session cache poisoned");
+fn model_for(model: &Path) -> Result<Arc<camp::CampPlus>> {
+    let cache = MODELS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().expect("campplus cache poisoned");
     if let Some(existing) = guard.get(model) {
         return Ok(existing.clone());
     }
-    let session = ort::session::Session::builder()
-        .with_context(|| "create ONNX Runtime session builder")?
-        .commit_from_file(model)
-        .with_context(|| format!("load ONNX model {}", model.display()))?;
-    let session = Arc::new(Mutex::new(session));
-    guard.insert(model.to_path_buf(), session.clone());
-    Ok(session)
+    let loaded = Arc::new(camp::CampPlus::load(model)?);
+    guard.insert(model.to_path_buf(), loaded.clone());
+    Ok(loaded)
 }
 
 /// Run CAMPlus on pre-computed `(frames, 80)` features, returning 192 floats.
@@ -331,27 +274,8 @@ pub fn embed_features(model: &Path, features: &[f32], frames: usize) -> Result<V
             features.len()
         );
     }
-    let session = session_for(model)?;
-    let tensor = ort::value::Tensor::from_array((
-        [1i64, frames as i64, NUM_MEL_BINS as i64],
-        features.to_vec(),
-    ))
-    .with_context(|| "build campplus input tensor")?;
-    let mut session = session.lock().expect("session mutex poisoned");
-    let output = session
-        .run(ort::inputs!["input" => tensor])
-        .with_context(|| "run campplus.onnx")?;
-    let (shape, values) = output[0]
-        .try_extract_tensor::<f32>()
-        .with_context(|| "extract campplus output")?;
-    let values = values.to_vec();
-    if values.len() != SPEAKER_EMBEDDING_DIM {
-        bail!(
-            "campplus: expected {SPEAKER_EMBEDDING_DIM}-dim embedding, got {:?}",
-            shape
-        );
-    }
-    Ok(values)
+    let camp = model_for(model)?;
+    camp.forward(features, frames)
 }
 
 /// 192-dim speaker embedding from 16 kHz mono audio, using the checkpoint's

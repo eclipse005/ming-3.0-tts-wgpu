@@ -42,7 +42,7 @@ cargo build --release        # target/release/ming-tts-wgpu
 
 | 依赖 | 什么时候需要 |
 |---|---|
-| `onnxruntime` 动态库 | 只有"给 `--prompt_wav_path` 并且 `--use_spk_emb`"才需要（CAMPlus 说话人编码器）。`--spk_emb_path` 和其余功能都不需要。用 `ORT_DYLIB_PATH`（或 `MING_ONNXRUNTIME_DIR`）指向它。 |
+| `onnxruntime` | 不需要。CAMPlus 说话人编码（`--use_spk_emb` + 提示音频）已用纯 Rust 直接读取 `campplus.onnx` 原生运行。 |
 | `tn_data/` | 已随仓库提供：文本规范化用的 pynini 编译自动机。`MING_TN_DIR` 可以换路径，`--no_text_normalization` 可以跳过。 |
 
 ### 模型下载

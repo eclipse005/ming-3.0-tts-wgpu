@@ -35,7 +35,7 @@ pub mod shaders;
 #[cfg(test)]
 mod smoke;
 pub mod synth;
-mod spk;
+pub mod spk;
 pub mod tasks;
 mod text;
 mod tn;

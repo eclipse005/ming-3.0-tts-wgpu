@@ -45,7 +45,7 @@ the model itself.
 
 | Dependency | When |
 |---|---|
-| `onnxruntime` shared library | Only for `--use_spk_emb` with a prompt recording (the CAMPlus speaker encoder). `--spk_emb_path` and everything else need nothing extra. Point `ORT_DYLIB_PATH` (or `MING_ONNXRUNTIME_DIR`) at it. |
+| `onnxruntime` | Not required. CAMPlus speaker encoding (`--use_spk_emb` with a prompt recording) runs natively in pure Rust directly from `campplus.onnx`. |
 | `tn_data/` | Shipped in this repository: the compiled pynini automata the text normaliser uses. `MING_TN_DIR` overrides the location, `--no_text_normalization` skips it. |
 
 ### Model download

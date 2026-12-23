@@ -3,7 +3,7 @@
 //!
 //! Both backends -- `crate::pipeline::Pipeline` (wgpu) and
 //! `crate::cpu::CpuPipeline` (hand-written host code) -- plug into
-//! [`synthesize`] through [`Backend`], so this orchestration exists once. Only
+//! [`synthesize_with_speaker`] through [`Backend`], so this orchestration exists once. Only
 //! the tensor maths, the decode loop and the VAE decode are per-device; keeping
 //! them behind the trait is what stops the two paths from drifting apart (the
 //! STYLE re-conditioning and the CFM history seed have both drifted before).
@@ -44,7 +44,7 @@ pub struct Job<'a> {
     pub reference_first_fragment: bool,
 }
 
-/// The per-device operations [`synthesize`] needs. The GPU implementations are
+/// The per-device operations [`synthesize_with_speaker`] needs. The GPU implementations are
 /// the same calls the parity tests make, so a backend that satisfies the CLI
 /// also satisfies the numeric tests.
 pub trait Backend {
@@ -75,8 +75,16 @@ pub trait Backend {
 }
 
 /// Condition the backend on the requested voice, run every fragment and write
-/// the concatenated waveform to `--output`.
-pub fn synthesize(job: &Job<'_>, be: &mut dyn Backend, rng: &mut dyn Noise) -> Result<()> {
+/// the concatenated waveform to `--output`. Optionally accepts a precomputed
+/// 192-dim CAMPlus speaker embedding (skipping prompt wav reload and CAMPlus
+/// inference when no acoustic prompt transcript is used). Returns `true` if
+/// every fragment fired its stop head (EOS) before hitting `max_decode_steps`.
+pub fn synthesize_with_speaker(
+    job: &Job<'_>,
+    be: &mut dyn Backend,
+    rng: &mut dyn Noise,
+    spk_emb: Option<&[f32]>,
+) -> Result<bool> {
     let a = job.args;
     let req = job.req;
     println!("fragments: {}", job.fragments.len());
@@ -86,7 +94,14 @@ pub fn synthesize(job: &Job<'_>, be: &mut dyn Backend, rng: &mut dyn Noise) -> R
     // projection in the reference (BailingMM.prepare_input_embed), so it is just
     // a zero row here.
     let mut spk_rows: Vec<Vec<f32>> = Vec::new();
-    if a.use_zero_spk_emb {
+    if let Some(emb) = spk_emb {
+        ensure!(
+            emb.len() == 192,
+            "expected a 192-dim speaker embedding, got {}",
+            emb.len()
+        );
+        spk_rows.push(be.project_speaker(emb)?);
+    } else if a.use_zero_spk_emb {
         spk_rows.push(vec![0.0; HIDDEN]);
     } else if a.use_spk_emb {
         // One slot per precomputed .pt vector, exactly like
@@ -101,11 +116,12 @@ pub fn synthesize(job: &Job<'_>, be: &mut dyn Backend, rng: &mut dyn Noise) -> R
     }
 
     let need_prompt = !a.prompt_wav_path.is_empty() && req.prompt_text.is_some();
+    let need_wav_spk = spk_emb.is_none() && a.use_spk_emb && spk_rows.is_empty();
     let mut prompt_text = req.prompt_text.clone();
     let mut prompt_latent: Option<(Vec<f32>, usize)> = None;
-    if !a.prompt_wav_path.is_empty() {
-        let (at_44k, for_spk) = read_prompt_wavs(&a.prompt_wav_path, a.use_spk_emb)?;
-        if a.use_spk_emb && spk_rows.is_empty() {
+    if !a.prompt_wav_path.is_empty() && (need_prompt || need_wav_spk) {
+        let (at_44k, for_spk) = read_prompt_wavs(&a.prompt_wav_path, need_wav_spk)?;
+        if need_wav_spk {
             let onnx = job.model_dir.join("campplus.onnx");
             let emb = spk::embed_16k_with(&onnx, &for_spk).context("campplus speaker embedding")?;
             spk_rows.push(be.project_speaker(&emb)?);
@@ -133,6 +149,7 @@ pub fn synthesize(job: &Job<'_>, be: &mut dyn Backend, rng: &mut dyn Noise) -> R
     };
 
     let mut out: Vec<f32> = Vec::new();
+    let mut all_stopped = true;
     for (index, fragment) in job.fragments.iter().enumerate() {
         let layout = tok::build_input_ids(
             job.tok,
@@ -199,6 +216,9 @@ pub fn synthesize(job: &Job<'_>, be: &mut dyn Backend, rng: &mut dyn Noise) -> R
             &params,
         )?;
         let decode_time = t0.elapsed();
+        if decoded.stopped_at.is_none() {
+            all_stopped = false;
+        }
         let n = decoded.latents.len() / LATENT_DIM;
         if let Ok(path) = std::env::var("MING_DUMP_LATENTS") {
             let mut bytes = Vec::with_capacity(decoded.latents.len() * 4);
@@ -252,7 +272,7 @@ pub fn synthesize(job: &Job<'_>, be: &mut dyn Backend, rng: &mut dyn Noise) -> R
         a.output,
         out.len() as f64 / SAMPLE_RATE as f64
     );
-    Ok(())
+    Ok(all_stopped)
 }
 
 /// Resample each prompt wav once, from its NATIVE rate: one branch goes to

@@ -26,7 +26,7 @@ pub use pipeline::CpuPipeline;
 pub const ZC: usize = 64;
 
 /// `--device cpu`: load the checkpoint into the host pipeline. The shared
-/// `crate::backend::synthesize` drives it from there on.
+/// `crate::backend::synthesize_with_speaker` drives it from there on.
 pub fn load(model_dir: &Path) -> Result<CpuPipeline> {
     println!("device: cpu (hand-written Rust backend, rayon)");
     let t0 = std::time::Instant::now();
