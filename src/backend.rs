@@ -262,6 +262,7 @@ pub fn synthesize_with_speaker(
             decoded.stopped_at,
             vae_time.as_secs_f64()
         );
+        fade_fragment_join(&mut wav, index, job.fragments.len());
         out.extend_from_slice(&wav);
     }
 
@@ -273,6 +274,55 @@ pub fn synthesize_with_speaker(
         out.len() as f64 / SAMPLE_RATE as f64
     );
     Ok(all_stopped)
+}
+
+/// Apply a short 5 ms raised-cosine fade at internal fragment boundaries when
+/// joining multi-fragment utterances so non-zero fragment starts do not click.
+/// Single-fragment outputs stay bit-for-bit identical to the reference.
+fn fade_fragment_join(wav: &mut [f32], index: usize, total: usize) {
+    if total <= 1 || wav.is_empty() {
+        return;
+    }
+    let fade = (SAMPLE_RATE as usize * 5 / 1000).min(wav.len() / 2);
+    if fade == 0 {
+        return;
+    }
+    if index > 0 {
+        for (i, s) in wav.iter_mut().take(fade).enumerate() {
+            let u = i as f32 / fade as f32;
+            *s *= 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
+        }
+    }
+    if index + 1 < total {
+        let n = wav.len();
+        for i in 0..fade {
+            let u = i as f32 / fade as f32;
+            wav[n - 1 - i] *= 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fade_fragment_join_smooths_internal_seams_only() {
+        let mut single = vec![0.5f32; 1000];
+        fade_fragment_join(&mut single, 0, 1);
+        assert_eq!(single[0], 0.5);
+        assert_eq!(single[999], 0.5);
+
+        let mut first = vec![0.5f32; 1000];
+        fade_fragment_join(&mut first, 0, 2);
+        assert_eq!(first[0], 0.5);
+        assert_eq!(first[999], 0.0);
+
+        let mut second = vec![0.5f32; 1000];
+        fade_fragment_join(&mut second, 1, 2);
+        assert_eq!(second[0], 0.0);
+        assert_eq!(second[999], 0.5);
+    }
 }
 
 /// Resample each prompt wav once, from its NATIVE rate: one branch goes to
