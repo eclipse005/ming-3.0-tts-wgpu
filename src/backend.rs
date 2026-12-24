@@ -302,29 +302,6 @@ fn fade_fragment_join(wav: &mut [f32], index: usize, total: usize) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fade_fragment_join_smooths_internal_seams_only() {
-        let mut single = vec![0.5f32; 1000];
-        fade_fragment_join(&mut single, 0, 1);
-        assert_eq!(single[0], 0.5);
-        assert_eq!(single[999], 0.5);
-
-        let mut first = vec![0.5f32; 1000];
-        fade_fragment_join(&mut first, 0, 2);
-        assert_eq!(first[0], 0.5);
-        assert_eq!(first[999], 0.0);
-
-        let mut second = vec![0.5f32; 1000];
-        fade_fragment_join(&mut second, 1, 2);
-        assert_eq!(second[0], 0.0);
-        assert_eq!(second[999], 0.5);
-    }
-}
-
 /// Resample each prompt wav once, from its NATIVE rate: one branch goes to
 /// 16 kHz for the speaker embedding, the other to 44.1 kHz for the VAE.
 /// Chaining 48k -> 44.1k -> 16k is a different filter and measurably changes
@@ -348,4 +325,27 @@ fn read_prompt_wavs(paths: &[String], want_spk: bool) -> Result<(Vec<f32>, Vec<f
         });
     }
     Ok((at_44k, for_spk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fade_fragment_join_smooths_internal_seams_only() {
+        let mut single = vec![0.5f32; 1000];
+        fade_fragment_join(&mut single, 0, 1);
+        assert_eq!(single[0], 0.5);
+        assert_eq!(single[999], 0.5);
+
+        let mut first = vec![0.5f32; 1000];
+        fade_fragment_join(&mut first, 0, 2);
+        assert_eq!(first[0], 0.5);
+        assert_eq!(first[999], 0.0);
+
+        let mut second = vec![0.5f32; 1000];
+        fade_fragment_join(&mut second, 1, 2);
+        assert_eq!(second[0], 0.0);
+        assert_eq!(second[999], 0.5);
+    }
 }
