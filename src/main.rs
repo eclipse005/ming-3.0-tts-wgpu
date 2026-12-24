@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 // The CLI is a consumer of the library, not a second copy of the modules.
-use ming_tts_wgpu::{gpu, synth, worker};
+use ming_tts_wgpu::{gpu, synth, voices_cli, worker};
 
 #[derive(Parser)]
 #[command(name = "ming-tts", version, about = "Ming-3.0-tts-0.5b on wgpu")]
@@ -28,6 +28,11 @@ enum Cmd {
         #[command(flatten)]
         args: synth::Args,
     },
+    /// List built-in IP voices (no model loading required).
+    Voices {
+        #[command(flatten)]
+        args: voices_cli::ListArgs,
+    },
     /// Persistent JSON-lines worker: loads the model once, then serves one
     /// synthesis request per stdin line. One model load, many utterances.
     #[command(rename_all = "snake_case")]
@@ -46,6 +51,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Synth { args } => synth::run(args),
+        Cmd::Voices { args } => voices_cli::run(args),
         Cmd::Worker { args } => worker::run(args),
     }
 }

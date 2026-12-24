@@ -82,6 +82,7 @@ fn synthesize_short_utterance() {
         dialect: None,
         style: None,
         ip: None,
+        voice: None,
         cfg: 2.0,
         sigma: 0.25,
         temperature: 0.0,

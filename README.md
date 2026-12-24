@@ -26,6 +26,7 @@ PyTorch, no CUDA toolkit at runtime.
 * 🗣️ Every task mode of the 0.5b model — `TTS`, `SEED`, `PLAIN`, `MULTILINGUAL`,
   `BASIC`, `EMOTION`, `DIALECT`, `IP`, `VOICE_DESIGN`, `STYLE`, `FREEFORM`
 * 🎙️ Voice cloning from a prompt recording, or from a precomputed `.pt` speaker embedding
+* 🗂️ 241 documented built-in IP voices, with a zero-load catalog CLI / worker API (`voices`, `--voice`, `list_voices`)
 * ✂️ Sentence-level text splitting, with the STYLE re-conditioning the reference does
 * 🔤 Chinese/English text normalisation: the reference's pynini FST chain, its
   regex rule layer, and inflect-style English number wording
@@ -73,6 +74,26 @@ ming-tts-wgpu synth \
 The run prints the adapter in use, the fragment count, per-fragment decode/VAE
 timings and the stop step, then writes a 44.1 kHz mono WAV.
 
+Use a built-in IP voice with the `--voice` shortcut (expands to
+`--task IP --ip <name> --use_zero_spk_emb`):
+
+```bash
+ming-tts-wgpu voices                         # list all 241 built-in voices
+ming-tts-wgpu voices --query 悟空             # search by name / description
+ming-tts-wgpu voices --lang en --json        # machine-readable catalog
+
+ming-tts-wgpu synth \
+  --model_path ./Ming-3.0-tts-0.5b \
+  --voice 悟空 \
+  --text "俺老孙来也！呔，妖怪，吃俺老孙一棒！" \
+  --output ./wukong.wav
+```
+
+`voices` does not load the checkpoint or a GPU. The catalog is embedded from
+the [upstream voice catalog](https://github.com/inclusionAI/Ming-3.0-tts/blob/main/cookbooks/instructions.md)
+and maps to `ip` values learned in the weights; emotion-variant voices use the
+full identifier (e.g. `灵晓声_高兴`), where `生气` is distinct from `--emotion 愤怒`.
+
 Clone a voice instead of using the built-in one:
 
 ```bash
@@ -85,13 +106,14 @@ ming-tts-wgpu synth --model_path ./Ming-3.0-tts-0.5b --task TTS \
 | Option | Description |
 |---|---|
 | `--model_path <dir>` | Model directory (required) |
-| `--task <name>` | `TTS`, `SEED`, `PLAIN`, `MULTILINGUAL`, `BASIC`, `EMOTION`, `DIALECT`, `IP`, `VOICE_DESIGN`, `STYLE`, `FREEFORM` |
+| `--task <name>` | `TTS` (default), `SEED`, `PLAIN`, `MULTILINGUAL`, `BASIC`, `EMOTION`, `DIALECT`, `IP`, `VOICE_DESIGN`, `STYLE`, `FREEFORM` |
 | `--text <str>` / `--output <file>` | Text to speak and the WAV to write |
 | `--device <name>` | `cuda:0` (discrete, default), `igpu`, `cpu` (hand-written backend, no wgpu). `devices` lists the adapters |
 | `--seed <n>` | Sampler seed, default 1895 (same seed as the reference) |
 | `--language_id <code>` | `zh`, `en`, `ja`, `ko`, `de`, `fr`, `es` — bypasses zh/en normalisation for the others |
 | `--instruction <str>` | Free-form delivery instruction (`FREEFORM`) |
 | `--speed/--pitch/--volume/--emotion/--dialect/--style/--ip` | Task controls (`BASIC`, `EMOTION`, `DIALECT`, `IP`, `STYLE`) |
+| `--voice <name>` | Shortcut for a built-in IP voice (`--task IP --ip <name> --use_zero_spk_emb`); see `voices` |
 | `--prompt_wav_path <wav>` / `--prompt_text <str>` | Acoustic prompt for voice cloning |
 | `--spk_emb_path <pt>` / `--use_spk_emb` / `--use_zero_spk_emb` | Precomputed speaker vectors, CAMPlus embedding from the prompt, or a zeroed speaker slot |
 | `--max_length <n>` | Fragmentation threshold in characters, default 24 |
@@ -116,7 +138,7 @@ ming-tts-wgpu worker --model_path ./Ming-3.0-tts-0.5b --device cuda:0 <<'EOF'
 EOF
 ```
 
-Every key of `synth::Args` is accepted in snake_case (the same spelling as the CLI flags); `model_path` and `device` always come from the worker's own command line. Responses are single lines prefixed with `@@MING@@`. `{"cmd":"ping"}` answers `{"event":"pong"}`, `{"cmd":"shutdown"}` ends the loop, and a rejected request answers `ok:false` without ending the session.
+Every key of `synth::Args` is accepted in snake_case (the same spelling as the CLI flags); `model_path` and `device` always come from the worker's own command line. Responses are single lines prefixed with `@@MING@@`. `{"cmd":"ping"}` answers `{"event":"pong"}`, `{"cmd":"list_voices"}` returns the embedded voice catalog (optional `query` / `lang` / `gender` filters), `{"cmd":"shutdown"}` ends the loop, and a rejected request answers `ok:false` without ending the session.
 
 ### Library
 
@@ -124,7 +146,11 @@ The binary is a thin shell over the crate; in-process consumers skip the
 subprocess, the socket and the serialized protocol entirely:
 
 ```rust
-use ming_tts_wgpu::synth;
+use ming_tts_wgpu::{synth, voices};
+
+for v in voices::search("悟空") {
+    println!("{}: {:?}", v.ip, v.description);
+}
 
 let mut args = synth::Args::default();
 args.model_path = "./Ming-3.0-tts-0.5b".into();

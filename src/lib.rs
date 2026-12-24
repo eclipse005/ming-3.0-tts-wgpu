@@ -43,4 +43,6 @@ mod tok;
 mod vae;
 mod vae_dec;
 pub mod weights;
+pub mod voices;
+pub mod voices_cli;
 pub mod worker;

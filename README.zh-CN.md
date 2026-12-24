@@ -25,6 +25,7 @@ Rust 实现，使用 [wgpu](https://github.com/gfx-rs/wgpu) 做 GPU 加速。
 * 🗣️ 0.5b 模型的全部 task 模式 —— `TTS`、`SEED`、`PLAIN`、`MULTILINGUAL`、`BASIC`、
   `EMOTION`、`DIALECT`、`IP`、`VOICE_DESIGN`、`STYLE`、`FREEFORM`
 * 🎙️ 声音克隆：给一段参考录音，或者给预计算好的 `.pt` 说话人向量
+* 🗂️ 内置 241 个官方 IP 音色，零加载目录查询（CLI `voices`、`--voice`、worker `list_voices`）
 * ✂️ 按句切分长文本，并复刻参考实现的 STYLE 首片重条件
 * 🔤 中英文本规范化：参考实现那套 pynini FST 链 + 正则规则层 + inflect 风格英文数字措辞
 * 🧪 自带一套冒烟测试，以及下面那张逐阶段误差实测表
@@ -69,6 +70,25 @@ ming-tts-wgpu synth \
 运行时会打印实际用的适配器、分片数、每片的解码 / VAE 耗时和停止步，最后写一个
 44.1 kHz 单声道 WAV。
 
+用内置 IP 音色的快捷方式（`--voice` 自动展开为
+`--task IP --ip <音色名> --use_zero_spk_emb`）：
+
+```bash
+ming-tts-wgpu voices                    # 列出全部 241 个内置音色
+ming-tts-wgpu voices --query 悟空        # 按音色名 / 描述搜索
+ming-tts-wgpu voices --lang en --json   # 机器可读 JSON
+
+ming-tts-wgpu synth \
+  --model_path ./Ming-3.0-tts-0.5b \
+  --voice 悟空 \
+  --text "俺老孙来也！呔，妖怪，吃俺老孙一棒！" \
+  --output ./wukong.wav
+```
+
+`voices` 不加载权重、不占显存。目录来自 [官方音色文档](https://github.com/inclusionAI/Ming-3.0-tts/blob/main/cookbooks/instructions.md)，
+对应权重里学过的 `ip` 值；带情感变体的音色传完整标识符（如 `灵晓声_高兴`），
+其中 `生气` 与 `--emotion 愤怒` 不是同一个值。
+
 克隆一个音色：
 
 ```bash
@@ -81,13 +101,14 @@ ming-tts-wgpu synth --model_path ./Ming-3.0-tts-0.5b --task TTS \
 | 参数 | 说明 |
 |---|---|
 | `--model_path <dir>` | 模型目录（必填） |
-| `--task <name>` | `TTS`、`SEED`、`PLAIN`、`MULTILINGUAL`、`BASIC`、`EMOTION`、`DIALECT`、`IP`、`VOICE_DESIGN`、`STYLE`、`FREEFORM` |
+| `--task <name>` | `TTS`（默认）、`SEED`、`PLAIN`、`MULTILINGUAL`、`BASIC`、`EMOTION`、`DIALECT`、`IP`、`VOICE_DESIGN`、`STYLE`、`FREEFORM` |
 | `--text <str>` / `--output <file>` | 要合成的文本和写出的 WAV |
 | `--device <name>` | `cuda:0`（独显，默认）、`igpu`、`cpu`（手写后端，不走 wgpu）；`devices` 子命令列出适配器 |
 | `--seed <n>` | 采样种子，默认 1895（与参考实现同 seed） |
 | `--language_id <code>` | `zh`、`en`、`ja`、`ko`、`de`、`fr`、`es` —— 非中英会跳过中英规范化 |
 | `--instruction <str>` | 自然语言风格指令（`FREEFORM`） |
 | `--speed/--pitch/--volume/--emotion/--dialect/--style/--ip` | 各种控制（`BASIC`、`EMOTION`、`DIALECT`、`IP`、`STYLE`） |
+| `--voice <name>` | 内置 IP 音色快捷参数（等价于 `--task IP --ip <name> --use_zero_spk_emb`）；可用 `voices` 查看 |
 | `--prompt_wav_path <wav>` / `--prompt_text <str>` | 克隆用的声学提示 |
 | `--spk_emb_path <pt>` / `--use_spk_emb` / `--use_zero_spk_emb` | 预计算说话人向量 / 从提示音算 CAMPlus / 零说话人槽位 |
 | `--max_length <n>` | 分片阈值（字符数），默认 24 |
@@ -110,14 +131,18 @@ ming-tts-wgpu worker --model_path ./Ming-3.0-tts-0.5b --device cuda:0 <<'EOF'
 EOF
 ```
 
-请求里可以带 `synth::Args` 的任意字段（snake_case，和命令行参数同名）；`model_path` 和 `device` 永远取自 worker 自己的命令行。响应是一行一个、以 `@@MING@@` 开头。`{"cmd":"ping"}` 回 `{"event":"pong"}`，`{"cmd":"shutdown"}` 结束循环，单条请求失败只回 `ok:false`，会话继续跑。
+请求里可以带 `synth::Args` 的任意字段（snake_case，和命令行参数同名）；`model_path` 和 `device` 永远取自 worker 自己的命令行。响应是一行一个、以 `@@MING@@` 开头。`{"cmd":"ping"}` 回 `{"event":"pong"}`，`{"cmd":"list_voices"}` 返回内置音色目录（可带 `query` / `lang` / `gender` 过滤），`{"cmd":"shutdown"}` 结束循环，单条请求失败只回 `ok:false`，会话继续跑。
 
 ### 库
 
 二进制只是这个 crate 的薄壳；进程内调用可以完全跳过子进程、socket 和序列化协议：
 
 ```rust
-use ming_tts_wgpu::synth;
+use ming_tts_wgpu::{synth, voices};
+
+for v in voices::search("悟空") {
+    println!("{}: {:?}", v.ip, v.description);
+}
 
 let mut args = synth::Args::default();
 args.model_path = "./Ming-3.0-tts-0.5b".into();

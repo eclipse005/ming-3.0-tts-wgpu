@@ -17,8 +17,8 @@
 //! `model_path` / `device` are always taken from the worker's own CLI: they
 //! describe the already-loaded engine, not an individual utterance. Lines on
 //! stdout without the `@@MING@@` marker are the inference log and are ignored
-//! by the adapter; `{"cmd":"ping"}` and `{"cmd":"shutdown"}` are control
-//! messages that do not touch the model.
+//! by the adapter; `{"cmd":"ping"}`, `{"cmd":"list_voices"}` and
+//! `{"cmd":"shutdown"}` are control messages that do not touch the model.
 
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
@@ -137,6 +137,21 @@ pub fn run(a: Args) -> Result<()> {
             }
             Some("ping") => {
                 emit(&json!({"id": req.id, "ok": true, "event": "pong"}))?;
+                continue;
+            }
+            Some("list_voices") => {
+                let query = req.fields.get("query").and_then(Value::as_str);
+                let lang = req.fields.get("lang").and_then(Value::as_str);
+                let gender = req.fields.get("gender").and_then(Value::as_str);
+                let list = crate::voices_cli::filter(query, lang, gender);
+                emit(&json!({
+                    "id": req.id,
+                    "ok": true,
+                    "event": "voices",
+                    "source": crate::voices::CATALOG_SOURCE,
+                    "count": list.len(),
+                    "voices": list,
+                }))?;
                 continue;
             }
             Some(other) => {

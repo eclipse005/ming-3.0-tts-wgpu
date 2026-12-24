@@ -17,13 +17,13 @@ use std::path::{Path, PathBuf};
 /// one JSON object per request with the same snake_case field names as the CLI.
 /// `#[serde(default)]` + `Default` keep both surfaces in sync with clap's
 /// defaults, and unknown keys are ignored so a client can send extra metadata.
-#[derive(clap::Args, serde::Deserialize)]
+#[derive(clap::Args, serde::Deserialize, Clone)]
 #[serde(default)]
 #[command(rename_all = "snake_case")]
 pub struct Args {
     #[arg(long)]
     pub model_path: String,
-    #[arg(long)]
+    #[arg(long, default_value = "TTS")]
     pub task: String,
     #[arg(long)]
     pub text: String,
@@ -55,6 +55,9 @@ pub struct Args {
     pub style: Option<String>,
     #[arg(long)]
     pub ip: Option<String>,
+    /// Shortcut for `--task IP --ip <voice> --use_zero_spk_emb`.
+    #[arg(long)]
+    pub voice: Option<String>,
     #[arg(long, default_value_t = 2.0)]
     pub cfg: f64,
     #[arg(long, default_value_t = 0.25)]
@@ -94,6 +97,8 @@ pub struct Plan {
 }
 
 pub fn plan(a: &Args) -> Result<Plan> {
+    let a = resolve_voice(a)?;
+    let a = a.as_ref();
     let req = tasks::build_task_generation_kwargs(
         &a.task,
         &a.text,
@@ -173,6 +178,57 @@ pub fn run(a: Args) -> Result<()> {
     let p = plan(&a)?;
     let mut engine = Engine::load(&a, p.needs_encoder)?;
     engine.synthesize(&a, &p)
+}
+
+/// Expand `--voice` / `"voice"` into the exact built-in IP invocation.
+/// When `--voice` is used, conflicting task/voice fields are rejected rather
+/// than silently overridden; the legacy `--task IP --ip ...` form is untouched.
+fn resolve_voice(a: &Args) -> Result<std::borrow::Cow<'_, Args>> {
+    let name = match a.voice.as_deref() {
+        Some(name) => name.trim(),
+        None => return Ok(std::borrow::Cow::Borrowed(a)),
+    };
+    if name.is_empty() {
+        bail!("voice must not be empty");
+    }
+    let voice = crate::voices::find(name).ok_or_else(|| {
+        let hint = crate::voices::suggest(name, 5);
+        if hint.is_empty() {
+            anyhow::anyhow!("unknown built-in voice: {name}")
+        } else {
+            anyhow::anyhow!(
+                "unknown built-in voice: {name}; did you mean {}? (see `ming-tts-wgpu voices`)",
+                hint.iter().map(|v| format!("`{v}`")).collect::<Vec<_>>().join(", ")
+            )
+        }
+    })?;
+    let mut conflicts = Vec::new();
+    if !a.task.trim().is_empty()
+        && !a.task.trim().eq_ignore_ascii_case("IP")
+        && !a.task.trim().eq_ignore_ascii_case("TTS")
+    {
+        conflicts.push("task");
+    }
+    if a.ip.is_some() {
+        conflicts.push("ip");
+    }
+    if a.use_spk_emb || a.use_zero_spk_emb {
+        conflicts.push("use_spk_emb/use_zero_spk_emb");
+    }
+    if !a.prompt_wav_path.is_empty() || a.prompt_text.is_some() || !a.spk_emb_path.is_empty() {
+        conflicts.push("prompt_wav_path/prompt_text/spk_emb_path");
+    }
+    if a.instruction.is_some() || controls(a).is_some() {
+        conflicts.push("instruction/controls");
+    }
+    if !conflicts.is_empty() {
+        bail!("--voice cannot be combined with {}", conflicts.join(", "));
+    }
+    let mut resolved = a.clone();
+    resolved.task = "IP".into();
+    resolved.ip = Some(voice.ip.clone());
+    resolved.use_zero_spk_emb = true;
+    Ok(std::borrow::Cow::Owned(resolved))
 }
 
 /// The style knobs, boxed up only when at least one of them is set.
@@ -273,6 +329,7 @@ impl Default for Args {
             dialect: None,
             style: None,
             ip: None,
+            voice: None,
             cfg: 2.0,
             sigma: 0.25,
             temperature: 0.0,
